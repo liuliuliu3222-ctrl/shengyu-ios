@@ -19,10 +19,12 @@ final class EngineBridge: NSObject, ObservableObject, WKScriptMessageHandler, WK
     private let defaults = UserDefaults.standard
 
     // MARK: - 可配置服务器 / 访问码（持久化）
-    @Published var serverUrl: String {
+    // 默认值从 UserDefaults 读取；didSet 只在 init 之后的用户改动时触发，
+    // 避免 init 中赋值触发 didSet 访问 self（Swift 不允许 super.init 前用 self）。
+    @Published var serverUrl: String = UserDefaults.standard.string(forKey: "sy_server") ?? "https://a6f70ad8f98563b54.app.workbuddy.host" {
         didSet { defaults.set(serverUrl, forKey: "sy_server"); reloadEngine() }
     }
-    @Published var shareCode: String {
+    @Published var shareCode: String = UserDefaults.standard.string(forKey: "sy_code") ?? "RPJ2CPK2HK" {
         didSet { defaults.set(shareCode, forKey: "sy_code"); reloadEngine() }
     }
 
@@ -30,10 +32,6 @@ final class EngineBridge: NSObject, ObservableObject, WKScriptMessageHandler, WK
     private let defCode = "RPJ2CPK2HK"
 
     override init() {
-        self.serverUrl = UserDefaults.standard.string(forKey: "sy_server") ?? ""
-        self.shareCode = UserDefaults.standard.string(forKey: "sy_code") ?? ""
-        if self.serverUrl.isEmpty { self.serverUrl = defServer }
-        if self.shareCode.isEmpty { self.shareCode = defCode }
         super.init()
         buildWebView()
     }
