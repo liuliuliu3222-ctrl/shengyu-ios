@@ -1,5 +1,4 @@
 import SwiftUI
-import WebKit
 
 @main
 struct ShengYuApp: App {
@@ -14,16 +13,8 @@ struct ShengYuApp: App {
     var body: some Scene {
         WindowGroup {
             ZStack {
-                // 【根治 iOS 无声】引擎 WebView 铺满屏幕、放在最底层。
-                // 关键：必须让 WebKit 认为页面"可见"，否则 AudioContext 被冻结，
-                // ScriptProcessorNode 收发回调停摆 → 双向无声、麦圈不动。
-                // 它背景透明、被上面不透明的业务 UI 完全遮住，用户看不见；
-                // allowsHitTesting(false) 保证它不拦截任何触摸。
-                EngineHostView()
-                    .environmentObject(engine)
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
-
+                // 纯原生引擎：不再有任何 WKWebView / 网页。音频与网络全部由
+                // EngineBridge 用 AVAudioEngine + URLSession 原生实现，UI 由 SwiftUI 绘制。
                 RootView()
                     .environmentObject(state)
                     .environmentObject(engine)
@@ -67,15 +58,6 @@ struct LaunchView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(C.bg.ignoresSafeArea())
     }
-}
-
-/// 隐藏的 WKWebView 宿主（用 UIViewRepresentable 挂到视图树）
-struct EngineHostView: UIViewRepresentable {
-    @EnvironmentObject var engine: EngineBridge
-    func makeUIView(context: Context) -> UIView {
-        return engine.webView
-    }
-    func updateUIView(_ uiView: UIView, context: Context) {}
 }
 
 /// 全局 UI 设置

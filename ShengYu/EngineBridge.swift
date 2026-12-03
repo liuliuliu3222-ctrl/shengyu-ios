@@ -1,41 +1,85 @@
 import Foundation
-import WebKit
 import AVFoundation
 import SwiftUI
 
-/// 引擎回调事件：Swift 层用一个闭包统一接收，SwiftUI 视图按需订阅。
-/// event 对应 engine.js 里 bridge('onXxx', obj) 的 onXxx。
-final class EngineBridge: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
+/// 原生语音引擎（无 WebView / 无网页）。
+/// 直接用 URLSession 走 HTTP API + WebSocket 信令，用 AVAudioEngine 做 48kHz PCM16 采集/播放。
+/// 对外接口与旧 JS 引擎一致：call("VoiceEngine.xxx(...)") 调用 + onEvent(event, json) 回传，
+/// 因此 AppState 与所有 SwiftUI 界面无需改动。
+final class EngineBridge: NSObject, ObservableObject {
 
     static let shared = EngineBridge()
 
-    /// 事件回调（主线程）：(event, JSON 字符串)
+    /// 事件回调（主线程）：(event, JSON 字符串)，事件名与 JSON 结构与 engine.js 完全一致
     var onEvent: ((String, String) -> Void)?
-    /// 引擎就绪后触发，用于刷新 UI 状态
     @Published var engineReady = false
 
-    var webView: WKWebView!
-    private var pendingCalls: [String] = []
-    private let defaults = UserDefaults.standard
-
     // MARK: - 可配置服务器 / 访问码（持久化）
-    // 默认值从 UserDefaults 读取；didSet 只在 init 之后的用户改动时触发，
-    // 避免 init 中赋值触发 didSet 访问 self（Swift 不允许 super.init 前用 self）。
     @Published var serverUrl: String = UserDefaults.standard.string(forKey: "sy_server") ?? "https://a6f70ad8f98563b54.app.workbuddy.host" {
-        didSet { defaults.set(serverUrl, forKey: "sy_server"); reloadEngine() }
+        didSet { UserDefaults.standard.set(serverUrl, forKey: "sy_server") }
     }
     @Published var shareCode: String = UserDefaults.standard.string(forKey: "sy_code") ?? "RPJ2CPK2HK" {
-        didSet { defaults.set(shareCode, forKey: "sy_code"); reloadEngine() }
+        didSet { UserDefaults.standard.set(shareCode, forKey: "sy_code") }
     }
 
-    private let defServer = "https://a6f70ad8f98563b54.app.workbuddy.host"
-    private let defCode = "RPJ2CPK2HK"
+    // MARK: - 引擎内部状态
+    private var token: String = UserDefaults.standard.string(forKey: "sy_token") ?? ""
+    private var user: [String: Any] = [:]
+    private var selfId: String = ""
+    private var room: String = ""
+    private var roomName: String = ""
+    private var notice: String = ""
+    private var myRole: String = "member"
+    private var joined = false
+    private var manualLeave = false
+
+    private var micOn = true
+    private var forceMuted = false
+    private var onSeat = false
+    private var deafen = false
+    private var volume: Int = 100
+    private var seats: [Any?] = Array(repeating: nil, count: 9)
+    private var peers: [String: [String: Any]] = [:]     // id -> peer 信息
+    private var relaySeq: Int = 0
+    private var lastAudioSend: TimeInterval = 0
+
+    // MARK: - 网络
+    private var ws: URLSessionWebSocketTask?
+    private var connectTimer: Timer?
+    private var connectDone: ((Bool) -> Void)?
+    private var reconnectTimer: Timer?
+    private let httpSession = URLSession(configuration: .default)
+
+    // MARK: - 音频
+    private let audioEngine = AVAudioEngine()
+    private var playerNodes: [String: AVAudioPlayerNode] = [:]
+    private var inputFormat: AVAudioFormat?
+    private var converter: AVAudioConverter?
+    private var micTapInstalled = false
+    private var audioSessionConfigured = false
+    private var meterTimer: Timer?
+    private var rttTimer: Timer?
+    private var rttSentAt: TimeInterval = 0
+    private var selfLevel: Int = 0
+    private var peerLevels: [String: Int] = [:]
+    private let levelLock = NSLock()
+
+    private class RelayRecv {
+        var queue: [[Float]] = []
+        var buffered = 0
+        var started = false
+    }
+    private var relayRecv: [String: RelayRecv] = [:]
+    private let recvLock = NSLock()
+
+    private let sampleRate: Double = 48000
+    private let relayRate: Double = 48000
 
     override init() {
         super.init()
-        buildWebView()
-        // 来电/切后台/其他 App 抢占音频后，会话被中断；恢复时重新激活，
-        // 否则回到房间后会出现"双方都听不见"。
+        configureAudioSession()
+        setupAudioGraph()
+        DispatchQueue.main.async { self.engineReady = true }
         NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification,
             object: AVAudioSession.sharedInstance(), queue: .main
@@ -43,161 +87,78 @@ final class EngineBridge: NSObject, ObservableObject, WKScriptMessageHandler, WK
             guard let self = self,
                   let info = note.userInfo,
                   let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
-                  let type = AVAudioSession.InterruptionType(rawValue: raw),
-                  type == .ended else { return }
-            self.activateAudioSession()
+                  let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+            if type == .ended { self.reactivateAudio() }
         }
-        // 回到前台（解锁/切后台回来）时重新激活音频会话并解锁 Web Audio。
         NotificationCenter.default.addObserver(
-            forName: UIApplication.didBecomeActiveNotification,
-            object: nil, queue: .main
-        ) { [weak self] _ in
-            self?.activateAudioSession()
-        }
+            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.reactivateAudio() }
     }
 
-    private func buildWebView() {
-        let config = WKWebViewConfiguration()
-        config.allowsInlineMediaPlayback = true
-        config.mediaTypesRequiringUserActionForPlayback = []
-        config.allowsAirPlayForMediaPlayback = false
-        // 允许 WKWebView 内 getUserMedia（iOS 14.3+），麦克风权限由系统弹窗授权
-        config.suppressesIncrementalRendering = false
-
-        let content = WKUserContentController()
-        // 注入 NativeBridge：引擎通过 window.NativeBridge.emit(event, json) 回传
-        let bridgeJS = """
-        (function(){
-          if (!window.NativeBridge) {
-            window.NativeBridge = {
-              emit: function(event, json){
-                try { window.webkit.messageHandlers.nativeBridge.postMessage({event: event, json: json || '{}'}); }
-                catch(e){}
-              }
-            };
-          }
-          // ===== 根治 iOS AudioContext: interrupted =====
-          // iOS WebKit 在音频会话被重配/系统中断时，把 AudioContext 置为 interrupted，
-          // 此时所有 ScriptProcessor 回调冻结（采集/播放全停），且直接 resume() 无效；
-          // 系统恢复时它会先转 suspended，我们在 statechange 里立刻 resume 把回调拉起来。
-          window.__syCtxs = [];
-          (function hookAC(){
-            var AC = window.AudioContext || window.webkitAudioContext;
-            if (!AC || AC.__syHooked) return;
-            function Hooked(opts){
-              var ctx = new AC(opts);
-              try {
-                window.__syCtxs.push(ctx);
-                ctx.addEventListener('statechange', function(){
-                  var st = ctx.state;
-                  if (st === 'suspended' || st === 'interrupted') {
-                    try { ctx.resume(); } catch(e){}
-                    setTimeout(function(){ try { if (ctx.state !== 'running') ctx.resume(); } catch(e){} }, 150);
-                  }
-                });
-              } catch(e){}
-              return ctx;
-            }
-            Hooked.prototype = AC.prototype;
-            try { Object.defineProperty(Hooked, '__syHooked', {value: true}); } catch(e){}
-            try { window.AudioContext = Hooked; } catch(e){}
-            try { window.webkitAudioContext = Hooked; } catch(e){}
-          })();
-          // 原生层调用：强制把所有非 running 的 AudioContext 拉回运行（含 interrupted 恢复）
-          window.__forceResumeAudio = function(){
-            var ctxs = window.__syCtxs || [];
-            var n = 0;
-            function tick(){
-              n++;
-              var pending = false;
-              for (var i=0;i<ctxs.length;i++){
-                var c = ctxs[i];
-                if (c.state !== 'running') { pending = true; try { c.resume(); } catch(e){} }
-              }
-              if (pending && n < 10) setTimeout(tick, 150);
-            }
-            tick();
-            if (window.VoiceEngine && typeof VoiceEngine.resumeAudio === 'function') {
-              try { VoiceEngine.resumeAudio(); } catch(e){}
-            }
-          };
-          function unlock(){ if (window.__forceResumeAudio) window.__forceResumeAudio(); }
-          document.addEventListener('touchend', unlock, true);
-          document.addEventListener('click', unlock, true);
-        })();
-        """
-        let script = WKUserScript(source: bridgeJS, injectionTime: .atDocumentStart, forMainFrameOnly: false)
-        content.addUserScript(script)
-        content.add(self, name: "nativeBridge")
-        config.userContentController = content
-
-        let wv = WKWebView(frame: .zero, configuration: config)
-        wv.navigationDelegate = self
-        wv.uiDelegate = self
-        // 【根治 iOS 无声】不能 isHidden=true，也不能 1x1+近乎透明。
-        // iOS WebKit 判定页面"不可见/后台"后会冻结 AudioContext，ScriptProcessorNode
-        // 的采集与播放回调全部停摆 → 双方互相听不到、电平恒 0（麦圈不动）。
-        // 改为：WebView 铺满屏幕、背景透明、置于 UI 最底层被遮住、禁用点击，
-        // 始终保持"可见活跃"，AudioContext 才不会被冻结。
-        wv.isHidden = false
-        wv.isOpaque = false
-        wv.backgroundColor = .clear
-        wv.scrollView.isScrollEnabled = false
-        wv.scrollView.backgroundColor = .clear
-        self.webView = wv
-        loadEngine()
+    // MARK: - 事件回传（与 engine.js bridge 一致，始终主线程）
+    private func emit(_ event: String, _ obj: [String: Any] = [:]) {
+        var json = "{}"
+        if let data = try? JSONSerialization.data(withJSONObject: obj, options: []),
+           let s = String(data: data, encoding: .utf8) { json = s }
+        DispatchQueue.main.async { self.onEvent?(event, json) }
     }
 
-    /// 加载引擎页面（带访问码 + 破缓存时间戳）
-    func loadEngine() {
-        guard let wv = webView else { return }
-        var base = serverUrl
-        if let q = base.firstIndex(of: "?") { base = String(base[..<q]) }
-        while base.hasSuffix("/") { base.removeLast() }
-        var url = base + "/engine.html?_v=" + String(Int(Date().timeIntervalSince1970 * 1000))
-        if !shareCode.isEmpty {
-            let encoded = shareCode.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? shareCode
-            url += "&sharecode=" + encoded
-        }
-        if let u = URL(string: url) {
-            wv.load(URLRequest(url: u))
-        }
-    }
-
-    func reloadEngine() {
-        engineReady = false
-        pendingCalls.removeAll()
-        loadEngine()
-    }
-
-    // MARK: - WKScriptMessageHandler：接收引擎事件
-    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard let body = message.body as? [String: Any],
-              let event = body["event"] as? String else { return }
-        let json = body["json"] as? String ?? "{}"
-        DispatchQueue.main.async {
-            if event == "onEngineReady" {
-                self.engineReady = true
-                for c in self.pendingCalls { self.webView.evaluateJavaScript(c, completionHandler: nil) }
-                self.pendingCalls.removeAll()
-            }
-            self.onEvent?(event, json)
-        }
-    }
-
-    // MARK: - 调用引擎 API（引擎未就绪时缓存，就绪后补发）
+    // MARK: - JS 调用兼容层：解析 "VoiceEngine.xxx(args...)" 路由到原生方法
     func call(_ js: String) {
-        let expr = "VoiceEngine." + js
-        DispatchQueue.main.async {
-            if self.engineReady {
-                self.webView.evaluateJavaScript(expr, completionHandler: nil)
-            } else {
-                self.pendingCalls.append(expr)
-            }
-        }
+        let expr = js.hasPrefix("VoiceEngine.") ? String(js.dropFirst("VoiceEngine.".count)) : js
+        guard let lp = expr.firstIndex(of: "("), expr.hasSuffix(")") else { return }
+        let name = String(expr[..<lp])
+        let inner = expr[expr.index(after: lp)..<expr.endIndex]
+        let argText = String(inner.dropLast())
+        dispatch(method: name, args: Self.parseArgs(argText))
     }
 
-    /// JS 字符串转义（参数安全传递）
+    /// 解析 JS 调用参数：字符串(带引号，含转义)、数字、true/false
+    private static func parseArgs(_ text: String) -> [Any] {
+        let s = Array(text)
+        var out: [Any] = []
+        var i = 0
+        func skipSpace() { while i < s.count && (s[i] == " " || s[i] == "\t") { i += 1 } }
+        while i < s.count {
+            skipSpace()
+            if i >= s.count { break }
+            let c = s[i]
+            if c == "\"" {
+                i += 1
+                var str = ""
+                while i < s.count {
+                    let ch = s[i]
+                    if ch == "\\" && i + 1 < s.count {
+                        let n = s[i + 1]
+                        if n == "n" { str.append("\n") }
+                        else if n == "r" { str.append("\r") }
+                        else if n == "t" { str.append("\t") }
+                        else { str.append(n) }
+                        i += 2
+                        continue
+                    }
+                    if ch == "\"" { i += 1; break }
+                    str.append(ch); i += 1
+                }
+                out.append(str)
+            } else if c == "t" {
+                out.append(true); i += 4
+            } else if c == "f" {
+                out.append(false); i += 5
+            } else {
+                var num = ""
+                while i < s.count && (s[i].isNumber || s[i] == "-" || s[i] == ".") {
+                    num.append(s[i]); i += 1
+                }
+                if let d = Double(num) { out.append(d) }
+                else { while i < s.count && s[i] != "," { i += 1 } }
+            }
+            skipSpace()
+            if i < s.count && s[i] == "," { i += 1 }
+        }
+        return out
+    }
+
     static func jsStr(_ s: String) -> String {
         let escaped = s.replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
@@ -206,95 +167,782 @@ final class EngineBridge: NSObject, ObservableObject, WKScriptMessageHandler, WK
         return "\"\(escaped)\""
     }
 
-    // MARK: - 音频会话：iOS 用 AVAudioSession 播放/采集（媒体通道，避免通话音量条）
-    // 会话类别/采样率只在首次配置。反复 setCategory/setPreferredSampleRate 会触发
-    // 音频路由重建，把 WebKit 的 AudioContext 打成 interrupted（诊断里就是这状态），
-    // 一旦 interrupted，采集/播放的 ScriptProcessor 回调全部停摆 → 双方互相听不到。
-    private var audioSessionConfigured = false
-    func activateAudioSession() {
-        let session = AVAudioSession.sharedInstance()
-        if !audioSessionConfigured {
-            // .allowBluetooth 与 .allowBluetoothA2DP 互斥，只保留 HFP 蓝牙语音。
-            do {
-                try session.setCategory(.playAndRecord, mode: .default,
-                                        options: [.defaultToSpeaker, .allowBluetooth])
-            } catch {
-                try? session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+    private func dispatch(method: String, args: [Any]) {
+        func str(_ i: Int) -> String {
+            if args.count <= i { return "" }
+            if let d = args[i] as? Double, d == d.rounded() && d < 1e12 { return String(Int(d)) }
+            return "\(args[i])"
+        }
+        func num(_ i: Int) -> Int {
+            if args.count <= i { return 0 }
+            if let d = args[i] as? Double { return Int(d) }
+            if let n = args[i] as? Int { return n }
+            return 0
+        }
+        func bool(_ i: Int) -> Bool {
+            if args.count <= i { return false }
+            if let b = args[i] as? Bool { return b }
+            return (args[i] as? Double ?? 0) != 0
+        }
+        switch method {
+        case "restore": restore(token: str(0))
+        case "login": login(str(0), str(1))
+        case "register": register(str(0), str(1), str(2))
+        case "me": me()
+        case "logout": logout()
+        case "updateProfile": updateProfile(str(0), str(1))
+        case "checkRoom": checkRoom(str(0))
+        case "listRooms": listRooms()
+        case "join": joinRoom(str(0))
+        case "leave": leaveRoom()
+        case "setMic": setMic(bool(0))
+        case "setDeafen": setDeafen(bool(0))
+        case "setVolume": setVolume(num(0))
+        case "setEarMonitor": setEarMonitor(bool(0))
+        case "resumeAudio": reactivateAudio()
+        case "setNotice": setNotice(str(0))
+        case "getNotice": getNotice(str(0))
+        case "getRoomBg": getRoomBg(str(0))
+        case "uploadAvatar": uploadAvatar(str(0))
+        case "uploadRoomBg": uploadRoomBg(str(0), str(1))
+        case "chat": chat(str(0))
+        case "takeSeat": takeSeat(num(0))
+        case "leaveSeat": leaveSeat()
+        case "assignSeat": assignSeat(str(0), num(1))
+        case "removeSeat": removeSeat(str(0))
+        case "kick": kick(str(0))
+        case "setMute": setMute(str(0), bool(1))
+        case "setBan": setBan(str(0), bool(1))
+        case "setRole": setRole(str(0), str(1))
+        case "transfer": transfer(str(0))
+        case "publishRoom": publishRoom(bool(0), str(1))
+        case "ping": ping()
+        case "diagnose": diagnose()
+        default: break
+        }
+    }
+
+    // MARK: - HTTP API
+    private func apiURL(_ path: String, query: [String: String] = [:]) -> URL? {
+        var base = serverUrl
+        while base.hasSuffix("/") { base.removeLast() }
+        guard var comps = URLComponents(string: base + path) else { return nil }
+        var items = comps.queryItems ?? []
+        if !shareCode.isEmpty { items.append(URLQueryItem(name: "sharecode", value: shareCode)) }
+        for (k, v) in query { items.append(URLQueryItem(name: k, value: v)) }
+        if !token.isEmpty { items.append(URLQueryItem(name: "token", value: token)) }
+        comps.queryItems = items
+        return comps.url
+    }
+
+    private func api(_ path: String, method: String = "GET", body: [String: Any]? = nil,
+                     query: [String: String] = [:], completion: @escaping (Result<[String: Any], Error>) -> Void) {
+        guard let url = apiURL(path, query: query) else {
+            completion(.failure(NSError(domain: "url", code: -1))); return
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if !token.isEmpty { req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
+        if let b = body, let data = try? JSONSerialization.data(withJSONObject: b, options: []) {
+            req.httpBody = data
+        }
+        httpSession.dataTask(with: req) { data, resp, err in
+            if let err = err { completion(.failure(err)); return }
+            guard let data = data else { completion(.failure(NSError(domain: "data", code: -1))); return }
+            var obj: [String: Any] = [:]
+            if let j = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] { obj = j }
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if status >= 200 && status < 300 { completion(.success(obj)) }
+            else {
+                let msg = obj["error"] as? String ?? "请求失败"
+                completion(.failure(NSError(domain: "api", code: status, userInfo: [NSLocalizedDescriptionKey: msg])))
             }
-            // 采样率与 relay(48k) 对齐，仅首次设置
-            try? session.setPreferredSampleRate(48000)
-            audioSessionConfigured = true
-        }
-        // setActive 幂等，可安全重复调用
-        do {
-            try session.setActive(true, options: [.notifyOthersOnDeactivation])
-        } catch {
-            print("AVAudioSession setActive failed: \(error)")
-        }
-        // 强制恢复所有 AudioContext（含 interrupted → suspended → running）
-        forceResumeAudio()
+        }.resume()
     }
 
-    /// 只做轻量 JS 解锁，绝不重配 AVAudioSession
-    private func forceResumeAudio() {
-        webView?.evaluateJavaScript("window.__forceResumeAudio && window.__forceResumeAudio()", completionHandler: nil)
+    private func restore(token: String) {
+        self.token = token
+        UserDefaults.standard.set(token, forKey: "sy_token")
+        emit("onRestored", ["hasToken": !token.isEmpty])
     }
 
-    func deactivateAudioSession() {
-        stopAudioKeepAlive()
-        do {
-            try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        } catch { /* ignore */ }
-    }
-
-    // MARK: - 音频会话保活
-    // 注意：这里只做轻量 JS 解锁，绝不能调用 activateAudioSession/setCategory。
-    // 反复重配音频会话会把 AudioContext 打成 interrupted（诊断里就是这状态），
-    // 那正是"双方互相听不到"的根因。会话激活交给进房/权限/中断恢复的幂等调用。
-    private var audioKeepAlive: Timer?
-    func startAudioKeepAlive() {
-        stopAudioKeepAlive()
-        audioKeepAlive = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+    private func login(_ u: String, _ p: String) {
+        api("/api/login", method: "POST", body: ["username": u, "password": p]) { [weak self] r in
             guard let self = self else { return }
-            self.forceResumeAudio()
-        }
-    }
-    func stopAudioKeepAlive() {
-        audioKeepAlive?.invalidate()
-        audioKeepAlive = nil
-    }
-
-    // MARK: - WKUIDelegate：麦克风权限只弹一次系统授权，之后自动同意网页请求
-    // iOS 上 WKWebView 的 getUserMedia 默认每次都弹"某网址想使用麦克风"，
-    // 实现此回调后：App 已获系统麦克风权限就直接 grant，不再重复弹窗。
-    func webView(_ webView: WKWebView,
-                 requestMediaCapturePermissionFor origin: WKSecurityOrigin,
-                 initiatedByFrame frame: WKFrameInfo,
-                 type: WKMediaCaptureType,
-                 decisionHandler: @escaping (WKPermissionDecision) -> Void) {
-        switch AVAudioSession.sharedInstance().recordPermission {
-        case .granted:
-            // 已授权也必须确保音频会话处于 playAndRecord，否则采集轨静音。
-            self.activateAudioSession()
-            decisionHandler(.grant)
-        case .denied:
-            decisionHandler(.deny)
-        case .undetermined:
-            // 首次：请求系统授权，用户同意后本次也 grant
-            AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
-                if granted { self?.activateAudioSession() }
-                decisionHandler(granted ? .grant : .deny)
+            switch r {
+            case .success(let o):
+                guard let t = o["token"] as? String, let usr = o["user"] as? [String: Any] else {
+                    self.emit("onAuth", ["ok": false, "error": "返回数据异常"]); return
+                }
+                self.token = t; self.user = usr
+                UserDefaults.standard.set(t, forKey: "sy_token")
+                self.emit("onAuth", ["ok": true, "token": t, "user": usr])
+            case .failure(let e):
+                self.emit("onAuth", ["ok": false, "error": e.localizedDescription])
             }
-        @unknown default:
-            decisionHandler(.grant)
         }
     }
 
-    // MARK: - WKNavigationDelegate
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        print("engine load failed: \(error)")
+    private func register(_ u: String, _ p: String, _ n: String) {
+        api("/api/register", method: "POST", body: ["username": u, "password": p, "nickname": n]) { [weak self] r in
+            guard let self = self else { return }
+            switch r {
+            case .success(let o):
+                guard let t = o["token"] as? String, let usr = o["user"] as? [String: Any] else {
+                    self.emit("onAuth", ["ok": false, "error": "返回数据异常"]); return
+                }
+                self.token = t; self.user = usr
+                UserDefaults.standard.set(t, forKey: "sy_token")
+                self.emit("onAuth", ["ok": true, "token": t, "user": usr])
+            case .failure(let e):
+                self.emit("onAuth", ["ok": false, "error": e.localizedDescription])
+            }
+        }
     }
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        // 页面加载完成，engine.js 会发 onEngineReady
+
+    private func me() {
+        api("/api/me") { [weak self] r in
+            guard let self = self else { return }
+            switch r {
+            case .success(let o):
+                if let usr = o["user"] as? [String: Any] { self.user = usr }
+                self.emit("onMe", ["ok": true, "user": self.user])
+            case .failure(let e):
+                self.emit("onMe", ["ok": false, "error": e.localizedDescription])
+            }
+        }
+    }
+
+    private func logout() {
+        token = ""; user = [:]
+        UserDefaults.standard.removeObject(forKey: "sy_token")
+        emit("onLoggedOut")
+    }
+
+    private func updateProfile(_ nickname: String, _ avatar: String) {
+        api("/api/profile", method: "POST", body: ["nickname": nickname, "avatar": avatar]) { [weak self] r in
+            guard let self = self else { return }
+            switch r {
+            case .success(let o):
+                if let usr = o["user"] as? [String: Any] { self.user = usr }
+                self.emit("onProfile", ["ok": true, "user": self.user])
+            case .failure(let e):
+                self.emit("onProfile", ["ok": false, "error": e.localizedDescription])
+            }
+        }
+    }
+
+    private func checkRoom(_ r: String) {
+        api("/api/room-exists", query: ["room": r]) { [weak self] res in
+            guard let self = self else { return }
+            switch res {
+            case .success(let o): self.emit("onRoomCheck", ["room": r, "exists": o["exists"] as? Bool ?? false])
+            case .failure(let e): self.emit("onRoomCheck", ["room": r, "exists": false, "error": e.localizedDescription])
+            }
+        }
+    }
+
+    private func listRooms() {
+        api("/api/rooms") { [weak self] r in
+            guard let self = self else { return }
+            switch r {
+            case .success(let o): self.emit("onRooms", ["ok": true, "rooms": o["rooms"] ?? []])
+            case .failure(let e): self.emit("onRooms", ["ok": false, "error": e.localizedDescription, "rooms": []])
+            }
+        }
+    }
+
+    private func getNotice(_ r: String) {
+        api("/api/room-notice", query: ["room": r]) { [weak self] res in
+            guard let self = self else { return }
+            var t = ""
+            if case .success(let o) = res { t = o["text"] as? String ?? "" }
+            self.emit("onNotice", ["text": t])
+        }
+    }
+
+    private func getRoomBg(_ r: String) {
+        api("/api/room-bg", query: ["room": r]) { [weak self] res in
+            guard let self = self else { return }
+            var u = ""
+            if case .success(let o) = res { u = o["url"] as? String ?? "" }
+            self.emit("onRoomBg", ["url": u])
+        }
+    }
+
+    private func setNotice(_ text: String) {
+        let t = String(text.prefix(60))
+        notice = t
+        sendWS(["type": "set-notice", "text": t])
+        emit("onNotice", ["text": t])
+    }
+
+    private func uploadAvatar(_ dataUrl: String) {
+        api("/api/avatar", method: "POST", body: ["data": dataUrl]) { [weak self] r in
+            guard let self = self else { return }
+            switch r {
+            case .success(let o):
+                if let usr = o["user"] as? [String: Any] { self.user = usr }
+                self.emit("onAvatar", ["ok": true, "url": o["url"] ?? "", "user": self.user])
+            case .failure(let e):
+                self.emit("onAvatar", ["ok": false, "error": e.localizedDescription])
+            }
+        }
+    }
+
+    private func uploadRoomBg(_ dataUrl: String, _ r: String) {
+        api("/api/room-bg", method: "POST", body: ["data": dataUrl, "room": r]) { [weak self] res in
+            guard let self = self else { return }
+            switch res {
+            case .success(let o): self.emit("onRoomBgUploaded", ["ok": true, "url": o["url"] ?? ""])
+            case .failure(let e): self.emit("onRoomBgUploaded", ["ok": false, "error": e.localizedDescription])
+            }
+        }
+    }
+
+    // MARK: - WebSocket
+    private func wsURL() -> URL? {
+        var base = serverUrl
+        while base.hasSuffix("/") { base.removeLast() }
+        guard var comps = URLComponents(string: base) else { return nil }
+        comps.scheme = (comps.scheme == "https") ? "wss" : "ws"
+        var items = comps.queryItems ?? []
+        if !shareCode.isEmpty { items.append(URLQueryItem(name: "sharecode", value: shareCode)) }
+        comps.queryItems = items
+        return comps.url
+    }
+
+    func connectWS(completion: @escaping (Bool) -> Void) {
+        guard let url = wsURL() else { completion(false); return }
+        let task = httpSession.webSocketTask(with: url)
+        ws = task
+        connectDone = completion
+        task.resume()
+        // 用一次 ping 探测握手是否成功（服务端 ping 不要求已进房）
+        connectTimer = Timer.scheduledTimer(withTimeInterval: 8, repeats: false) { [weak self] _ in
+            guard let self = self, let done = self.connectDone else { return }
+            self.connectDone = nil
+            task.cancel()
+            done(false)
+        }
+        // 稍等握手完成后再发探测 ping（URLSessionWebSocketTask 无 onOpen 回调）
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            self?.sendWS(["type": "ping", "t": Date().timeIntervalSince1970 * 1000])
+        }
+        receiveLoop()
+    }
+
+    private func receiveLoop() {
+        ws?.receive { [weak self] result in
+            guard let self = self else { return }
+            switch result {
+            case .success(let message):
+                let text: String?
+                switch message {
+                case .string(let t): text = t
+                case .data(let d): text = String(data: d, encoding: .utf8)
+                @unknown default: text = nil
+                }
+                DispatchQueue.main.async {
+                    if let text = text { self.handleWSMessage(text) }
+                    self.receiveLoop()
+                }
+            case .failure:
+                DispatchQueue.main.async {
+                    if !self.manualLeave && self.joined {
+                        self.emit("onConnState", ["ws": false, "peers": 0, "disconnected": true])
+                        self.scheduleReconnect()
+                    }
+                }
+            }
+        }
+    }
+
+    private func scheduleReconnect() {
+        reconnectTimer?.invalidate()
+        reconnectTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
+            guard let self = self, !self.manualLeave, self.joined else { return }
+            self.connectWS { ok in if ok { self.doJoin() } }
+        }
+    }
+
+    private func sendWS(_ obj: [String: Any]) {
+        guard let ws = ws else { return }
+        guard let data = try? JSONSerialization.data(withJSONObject: obj, options: []),
+              let text = String(data: data, encoding: .utf8) else { return }
+        ws.send(.string(text)) { _ in }
+    }
+
+    // MARK: - WS 消息处理（对齐 engine.js 的 switch）
+    private func handleWSMessage(_ text: String) {
+        guard let data = text.data(using: .utf8),
+              let msg = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any],
+              let type = msg["type"] as? String else { return }
+        switch type {
+        case "pong":
+            // 连接探测：首个 pong 视为握手成功
+            if let done = connectDone {
+                connectDone = nil
+                connectTimer?.invalidate()
+                done(true)
+            } else if rttSentAt > 0, let t = msg["t"] as? Double {
+                let ms = max(0, Int((Date().timeIntervalSince1970 - rttSentAt) * 1000))
+                rttSentAt = 0
+                emit("onRtt", ["ms": ms])
+            }
+        case "joined":
+            selfId = msg["selfId"] as? String ?? ""
+            room = msg["room"] as? String ?? room
+            myRole = msg["role"] as? String ?? "member"
+            roomName = msg["roomName"] as? String ?? ""
+            joined = true
+            if let arr = msg["seats"] as? [Any] { seats = normalizeSeats(arr) }
+            for p in (msg["members"] as? [[String: Any]]) ?? [] {
+                if let id = p["id"] as? String, id != selfId { peers[id] = p }
+            }
+            refreshSeatState()
+            sendWS(["type": "mic", "on": micOn])
+            if let n = msg["notice"] as? String { notice = n; emit("onNotice", ["text": n]) }
+            emit("onJoined", [
+                "room": room, "role": myRole, "selfId": selfId,
+                "members": membersList(), "seats": seatsPayload(),
+                "published": msg["published"] as? Bool ?? false,
+                "roomName": roomName, "notice": notice,
+            ])
+            startRTT()
+            emit("onConnState", ["ws": true])
+        case "seat-state":
+            if let arr = msg["seats"] as? [Any] {
+                seats = normalizeSeats(arr)
+                refreshSeatState()
+                emit("onSeatState", ["seats": seatsPayload()])
+            }
+        case "seat-changed":
+            emit("onSeatChanged", ["by": msg["by"] ?? "", "index": msg["index"] ?? -1, "kicked": msg["kicked"] as? Bool ?? false])
+        case "peer-joined":
+            if let p = msg["peer"] as? [String: Any], let id = p["id"] as? String {
+                peers[id] = p
+                emit("onPeerJoined", ["peer": p])
+                emit("onToast", ["msg": "\(p["name"] as? String ?? "有人") 加入了房间"])
+            }
+        case "peer-left":
+            if let id = msg["id"] as? String {
+                peers.removeValue(forKey: id)
+                recvLock.lock(); relayRecv.removeValue(forKey: id); recvLock.unlock()
+                removePlayer(for: id)
+                emit("onPeerLeft", ["id": id])
+            }
+        case "notice-update":
+            notice = String((msg["text"] as? String ?? "").prefix(60))
+            emit("onNotice", ["text": notice, "by": msg["by"] ?? ""])
+        case "notice-denied":
+            emit("onToast", ["msg": "只有房主可以修改公告"])
+        case "room-state":
+            if let rn = msg["roomName"] as? String { roomName = rn }
+            if let n = msg["notice"] as? String { notice = n; emit("onNotice", ["text": n]) }
+            for m in (msg["members"] as? [[String: Any]]) ?? [] {
+                if let id = m["id"] as? String {
+                    if id == selfId { myRole = m["role"] as? String ?? myRole }
+                    else { peers[id] = m }
+                }
+            }
+            if let arr = msg["seats"] as? [Any] {
+                seats = normalizeSeats(arr)
+                refreshSeatState()
+                emit("onSeatState", ["seats": seatsPayload()])
+            }
+            emit("onRoomState", ["members": membersList(), "myRole": myRole, "roomName": roomName])
+        case "publish-state":
+            if let rn = msg["roomName"] as? String { roomName = rn }
+            emit("onPublish", ["on": msg["on"] as? Bool ?? false, "roomName": roomName])
+        case "mic-update":
+            if let id = msg["id"] as? String {
+                let on = msg["on"] as? Bool ?? false
+                if var p = peers[id] { p["mic"] = on; peers[id] = p }
+                if id == selfId { micOn = on; applyMicCapture() }
+                emit("onMicUpdate", ["id": id, "on": on])
+            }
+        case "chat":
+            emit("onChat", [
+                "from": msg["from"] ?? "", "name": msg["name"] ?? "", "text": msg["text"] ?? "",
+                "time": msg["time"] ?? 0, "system": msg["system"] as? Bool ?? false,
+                "self": (msg["from"] as? String) == selfId,
+            ])
+        case "audio":
+            if let data = msg["data"] as? String, let from = msg["from"] as? String, from != selfId {
+                pushRelayAudio(from: from, data: data)
+            }
+        case "kicked":
+            manualLeave = true
+            emit("onKicked", ["by": msg["by"] ?? ""])
+            resetRoom()
+        case "force-muted":
+            // 服务端 on=true 表示"解除禁麦"，on=false 表示"禁麦"
+            let enabled = msg["on"] as? Bool ?? false
+            let reason = msg["reason"] as? String ?? ""
+            micOn = enabled
+            forceMuted = !enabled
+            applyMicCapture()
+            // AppState 的 onForceMuted 把 o["on"] 读成 forceMuted（锁状态），这里对齐：
+            // on = 是否处于禁麦锁定 = !enabled
+            emit("onForceMuted", ["on": !enabled, "locked": forceMuted, "micOn": enabled, "by": msg["by"] ?? "", "reason": reason])
+        case "chat-banned":
+            emit("onChatBanned", ["on": msg["on"] as? Bool ?? false, "by": msg["by"] ?? "房主", "reason": msg["reason"] ?? ""])
+        case "you-are-owner":
+            myRole = "owner"
+            emit("onYouAreOwner")
+            emit("onRoomState", ["members": membersList(), "myRole": myRole, "roomName": roomName])
+        case "auth-failed":
+            emit("onAuthFailed", ["msg": msg["message"] ?? "登录已失效"])
+        case "join-denied":
+            emit("onJoinDenied", ["reason": msg["reason"] ?? "", "msg": msg["message"] ?? "无法进入房间"])
+        case "role-revoked":
+            myRole = "member"
+            emit("onYouAreMember")
+            emit("onRoomState", ["members": membersList(), "myRole": myRole, "roomName": roomName])
+        default: break
+        }
+    }
+
+    private func normalizeSeats(_ arr: [Any]) -> [Any?] {
+        var out: [Any?] = Array(repeating: nil, count: 9)
+        for (i, v) in arr.enumerated() where i < 9 {
+            if let s = v as? String { out[i] = s }
+            else if let n = v as? NSNumber, n.intValue >= 0 { out[i] = n.stringValue }
+        }
+        return out
+    }
+
+    /// seats -> 可 JSON 序列化数组（nil 转 NSNull），与服务端下发的 [String?] 结构一致
+    private func seatsPayload() -> [Any] {
+        seats.map { (s: Any?) -> Any in s as? String ?? NSNull() }
+    }
+
+    private func membersList() -> [[String: Any]] {
+        peers.values.map { p in
+            [
+                "id": p["id"] ?? "", "name": p["name"] ?? "", "avatar": p["avatar"] ?? "",
+                "mic": p["mic"] ?? false, "role": p["role"] ?? "member",
+                "userId": p["userId"] ?? "", "chatBanned": p["chatBanned"] ?? false,
+            ]
+        }
+    }
+
+    // MARK: - 房间操作
+    private func joinRoom(_ r: String) {
+        manualLeave = false
+        room = r
+        if selfId.isEmpty {
+            selfId = UserDefaults.standard.string(forKey: "sy_peerid") ?? {
+                let id = UUID().uuidString
+                UserDefaults.standard.set(id, forKey: "sy_peerid")
+                return id
+            }()
+        }
+        connectWS { [weak self] ok in
+            guard let self = self else { return }
+            if ok { self.doJoin() }
+            else { self.emit("onJoinError", ["error": "连接服务器失败，请检查网络或访问码"]) }
+        }
+    }
+
+    private func doJoin() {
+        sendWS([
+            "type": "join", "room": room,
+            "name": (user["nickname"] as? String) ?? "我",
+            "id": selfId, "token": token,
+        ])
+    }
+
+    private func leaveRoom() {
+        manualLeave = true
+        if joined { sendWS(["type": "leave"]) }
+        resetRoom()
+        emit("onLeft")
+    }
+
+    private func resetRoom() {
+        reconnectTimer?.invalidate(); reconnectTimer = nil
+        stopMeter(); stopRTT()
+        ws?.cancel(); ws = nil
+        stopMicCapture()
+        recvLock.lock(); relayRecv.removeAll(); recvLock.unlock()
+        for id in Array(playerNodes.keys) { removePlayer(for: id) }
+        peers.removeAll()
+        seats = Array(repeating: nil, count: 9)
+        joined = false; myRole = "member"; notice = ""
+        onSeat = false; forceMuted = false; micOn = true
+        emit("onConnState", ["ws": false])
+    }
+
+    private func refreshSeatState() {
+        let was = onSeat
+        var idx = -1
+        for (i, s) in seats.enumerated() {
+            if let id = s as? String, id == selfId { idx = i; break }
+        }
+        onSeat = idx >= 0
+        if was != onSeat { emit("onMySeat", ["onSeat": onSeat, "index": idx]) }
+        applyMicCapture()
+    }
+
+    private func setMic(_ on: Bool) {
+        if on && forceMuted { emit("onToast", ["msg": "你已被禁麦，无法开麦"]); return }
+        if on && !onSeat { emit("onToast", ["msg": "请先上麦再开麦"]); applyMicCapture(); return }
+        micOn = on
+        applyMicCapture()
+        sendWS(["type": "mic", "on": micOn])
+        emit("onMicState", ["on": micOn, "locked": forceMuted, "onSeat": onSeat, "sending": micOn && !forceMuted && onSeat])
+    }
+
+    private func setDeafen(_ on: Bool) { deafen = on; emit("onDeafen", ["on": on]) }
+    private func setVolume(_ v: Int) { volume = max(0, min(100, v)); emit("onVolume", ["v": volume]) }
+    private func setEarMonitor(_ on: Bool) { emit("onEarMonitor", ["on": on]) }
+
+    private func chat(_ text: String) { sendWS(["type": "chat", "text": text]) }
+    private func takeSeat(_ i: Int) { sendWS(["type": "take-seat", "index": i]) }
+    private func leaveSeat() { sendWS(["type": "leave-seat"]) }
+    private func assignSeat(_ id: String, _ i: Int) { sendWS(["type": "assign-seat", "targetId": id, "index": i]) }
+    private func removeSeat(_ id: String) { sendWS(["type": "remove-seat", "targetId": id]) }
+    private func kick(_ id: String) { sendWS(["type": "kick", "targetId": id]) }
+    private func setMute(_ id: String, _ on: Bool) { sendWS(["type": "set-mute", "targetId": id, "on": on]) }
+    private func setBan(_ id: String, _ on: Bool) { sendWS(["type": "set-ban", "targetId": id, "on": on]) }
+    private func setRole(_ id: String, _ role: String) { sendWS(["type": "set-role", "targetId": id, "role": role]) }
+    private func transfer(_ id: String) { sendWS(["type": "transfer", "targetId": id]) }
+    private func publishRoom(_ on: Bool, _ name: String) { sendWS(["type": "publish", "on": on, "name": name]) }
+
+    private func ping() {
+        rttSentAt = Date().timeIntervalSince1970
+        sendWS(["type": "ping", "t": Date().timeIntervalSince1970 * 1000])
+    }
+    private func startRTT() {
+        stopRTT()
+        rttTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in self?.ping() }
+    }
+    private func stopRTT() { rttTimer?.invalidate(); rttTimer = nil }
+
+    // MARK: - 兼容旧调用点（AppState 保留这些方法调用，原生引擎内部已自行管理音频会话/麦克风）
+    func activateAudioSession() { configureAudioSession() }
+    func deactivateAudioSession() { stopMicCapture() }
+    func startAudioKeepAlive() { /* 原生引擎无需保活定时器 */ }
+    func stopAudioKeepAlive() { }
+
+    // MARK: - 音频会话（只配置一次）
+    private func configureAudioSession() {
+        guard !audioSessionConfigured else { return }
+        let s = AVAudioSession.sharedInstance()
+        do {
+            try s.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth])
+        } catch {
+            try? s.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+        }
+        try? s.setPreferredSampleRate(sampleRate)
+        try? s.setPreferredIOBufferDuration(0.02)
+        try? s.setActive(true, options: [.notifyOthersOnDeactivation])
+        audioSessionConfigured = true
+    }
+
+    private func reactivateAudio() {
+        try? AVAudioSession.sharedInstance().setActive(true, options: [.notifyOthersOnDeactivation])
+        if micTapInstalled {
+            stopMicCapture()
+            applyMicCapture()
+        }
+    }
+
+    private let playbackFormat = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1)!
+
+    private func setupAudioGraph() {
+        if !audioEngine.isRunning { try? audioEngine.start() }
+    }
+
+    // MARK: - 麦克风采集：仅 onSeat && micOn && !forceMuted 时运行
+    private func applyMicCapture() {
+        let shouldCapture = onSeat && micOn && !forceMuted && joined
+        if shouldCapture {
+            startMicCapture()
+            startMeter()
+        } else {
+            stopMicCapture()
+        }
+    }
+
+    private func startMicCapture() {
+        configureAudioSession()
+        if micTapInstalled { return }
+        let input = audioEngine.inputNode
+        let hw = input.inputFormat(forBus: 0)
+        let target = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
+        inputFormat = target
+        converter = (hw.sampleRate != sampleRate || hw.channelCount != 1)
+            ? AVAudioConverter(from: hw, to: target) : nil
+        input.installTap(onBus: 0, bufferSize: 1024, format: hw) { [weak self] buf, _ in
+            self?.onCaptured(buffer: buf)
+        }
+        micTapInstalled = true
+        if !audioEngine.isRunning { try? audioEngine.start() }
+    }
+
+    private func stopMicCapture() {
+        if micTapInstalled {
+            audioEngine.inputNode.removeTap(onBus: 0)
+            micTapInstalled = false
+        }
+        levelLock.lock(); selfLevel = 0; levelLock.unlock()
+    }
+
+    private func onCaptured(buffer: AVAudioPCMBuffer) {
+        let target = inputFormat ?? playbackFormat
+        var pcm: [Float] = []
+        if let conv = converter {
+            let outBuf = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: 4096)!
+            var consumed = false
+            conv.convert(to: outBuf, error: nil) { status in
+                if consumed { status.pointee = .noDataNow }
+                else { status.pointee = .haveData; consumed = true }
+                return buffer
+            }
+            if let ch = outBuf.floatChannelData {
+                pcm = Array(UnsafeBufferPointer(start: ch[0], count: Int(outBuf.frameLength)))
+            }
+        } else if let ch = buffer.floatChannelData {
+            pcm = Array(UnsafeBufferPointer(start: ch[0], count: Int(buffer.frameLength)))
+        }
+        guard !pcm.isEmpty else { return }
+
+        var sum: Float = 0
+        for v in pcm { sum += v * v }
+        let lvl = min(100, Int(sqrt(sum / Float(pcm.count)) * 300))
+        levelLock.lock(); selfLevel = lvl; levelLock.unlock()
+
+        guard onSeat && micOn && !forceMuted && joined else { return }
+        let now = Date().timeIntervalSince1970
+        if now - lastAudioSend < 0.005 { return }
+        lastAudioSend = now
+
+        var ints = [Int16](repeating: 0, count: pcm.count)
+        for i in 0..<pcm.count {
+            let v = max(-1, min(1, pcm[i]))
+            ints[i] = v < 0 ? Int16(v * 32768) : Int16(v * 32767)
+        }
+        let bytes = ints.withUnsafeBytes { Data($0) }
+        relaySeq = (relaySeq + 1) & 0xffff
+        sendWS(["type": "audio", "seq": relaySeq, "data": bytes.base64EncodedString()])
+    }
+
+    // MARK: - 播放：relay 音频入队 + 抖动缓冲 + 排入 AVAudioPlayerNode
+    private func pushRelayAudio(from: String, data: String) {
+        guard let bytes = Data(base64Encoded: data), bytes.count >= 2 else { return }
+        let n = bytes.count / 2
+        var floats = [Float](repeating: 0, count: n)
+        bytes.withUnsafeBytes { (ptr: UnsafeRawBufferPointer) in
+            let ints = ptr.bindMemory(to: Int16.self)
+            for i in 0..<n {
+                let v = ints[i]
+                floats[i] = Float(v) / (v < 0 ? 32768 : 32767)
+            }
+        }
+        var sum: Float = 0
+        for v in floats { sum += v * v }
+        let lvl = min(100, Int(sqrt(sum / Float(n)) * 300))
+        levelLock.lock(); peerLevels[from] = lvl; levelLock.unlock()
+
+        recvLock.lock()
+        var r = relayRecv[from]
+        if r == nil { r = RelayRecv(); relayRecv[from] = r! }
+        r!.queue.append(floats)
+        r!.buffered += floats.count
+        recvLock.unlock()
+
+        flushPlayback(from: from)
+        if meterTimer == nil { startMeter() }
+    }
+
+    private func ensurePlayer(for id: String) {
+        if playerNodes[id] != nil { return }
+        let node = AVAudioPlayerNode()
+        audioEngine.attach(node)
+        audioEngine.connect(node, to: audioEngine.mainMixerNode, format: playbackFormat)
+        playerNodes[id] = node
+        if !audioEngine.isRunning { try? audioEngine.start() }
+        node.play()
+    }
+
+    private func removePlayer(for id: String) {
+        guard let node = playerNodes.removeValue(forKey: id) else { return }
+        node.stop()
+        audioEngine.detach(node)
+    }
+
+    private func flushPlayback(from: String) {
+        recvLock.lock()
+        guard let r = relayRecv[from] else { recvLock.unlock(); return }
+        let keep = Int(sampleRate * 0.04)  // 40ms 抖动缓冲
+        if !r.started {
+            if r.buffered < keep { recvLock.unlock(); return }
+            r.started = true
+        }
+        var toPlay: [Float] = []
+        while !r.queue.isEmpty {
+            let chunk = r.queue[0]
+            if r.buffered - chunk.count >= keep {
+                toPlay.append(contentsOf: chunk)
+                r.buffered -= chunk.count
+                r.queue.removeFirst()
+            } else { break }
+        }
+        recvLock.unlock()
+        guard !toPlay.isEmpty else { return }
+
+        let gain: Float = deafen ? 0 : Float(volume) / 100.0
+        let buf = AVAudioPCMBuffer(pcmFormat: playbackFormat, frameCapacity: AVAudioFrameCount(toPlay.count))!
+        buf.frameLength = AVAudioFrameCount(toPlay.count)
+        if let ch = buf.floatChannelData {
+            for i in 0..<toPlay.count { ch[0][i] = toPlay[i] * gain }
+        }
+        ensurePlayer(for: from)
+        playerNodes[from]?.scheduleBuffer(buf, at: nil, options: [], completionHandler: nil)
+    }
+
+    // MARK: - 电平定时器（120ms 上报，与 engine.js 一致）
+    private func startMeter() {
+        if meterTimer != nil { return }
+        meterTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            self.levelLock.lock()
+            var levels: [String: Int] = ["self": self.selfLevel]
+            for (id, l) in self.peerLevels { levels[id] = l }
+            self.levelLock.unlock()
+            self.emit("onLevels", ["levels": levels])
+        }
+    }
+    private func stopMeter() { meterTimer?.invalidate(); meterTimer = nil }
+
+    // MARK: - 诊断（对齐 engine.js 的 onDiagnose 字段）
+    private func diagnose() {
+        recvLock.lock(); let receivers = relayRecv.count; recvLock.unlock()
+        levelLock.lock(); let sl = selfLevel; levelLock.unlock()
+        var peerArr: [[String: Any]] = []
+        for (id, p) in peers {
+            peerArr.append([
+                "id": id, "conn": "relay", "ice": "-", "route": "relay",
+                "levels": peerLevels[id] ?? 0, "name": p["name"] ?? "",
+            ])
+        }
+        emit("onDiagnose", [
+            "joined": joined, "selfId": selfId, "onSeat": onSeat, "micOn": micOn,
+            "forceMuted": forceMuted, "deafen": deafen, "volume": volume,
+            "selfLevel": sl, "audioCtx": "native-running", "peers": peerArr,
+            "relay": ["mode": true, "sending": micTapInstalled, "receivers": receivers, "seq": relaySeq],
+        ])
+    }
+
+    deinit {
+        ws?.cancel()
+        meterTimer?.invalidate()
+        rttTimer?.invalidate()
+        reconnectTimer?.invalidate()
+        connectTimer?.invalidate()
     }
 }
