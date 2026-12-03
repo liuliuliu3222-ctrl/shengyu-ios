@@ -103,7 +103,7 @@ final class EngineBridge: NSObject, ObservableObject {
     /// 会导致 App 直接闪退（典型症状：别人进房开麦后我这边瞬间退出）。
     /// 用 ObjCExceptionCatch 的 @try/@catch 兜住，音频异常时静默降级而绝不崩溃。
     private func guardedAudio(_ block: () -> Void) {
-        _ = ObjCExceptionCatch.tryBlock(block, error: nil)
+        _ = ObjCExceptionCatch.tryBlock(block)
     }
 
     // MARK: - 事件回传（与 engine.js bridge 一致，始终主线程）

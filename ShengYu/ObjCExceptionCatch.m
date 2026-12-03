@@ -2,16 +2,13 @@
 
 @implementation ObjCExceptionCatch
 
-+ (BOOL)tryBlock:(void (^)(void))block error:(NSError **)error {
++ (BOOL)tryBlock:(void (^)(void))block {
     @try {
         if (block) block();
         return YES;
     } @catch (NSException *exception) {
-        if (error) {
-            *error = [NSError errorWithDomain:@"ObjCExceptionCatch"
-                                        code:1
-                                    userInfo:@{NSLocalizedDescriptionKey: exception.reason ?: @"unknown"}];
-        }
+        // 吞掉异常：音频引擎异常时静默降级，绝不崩溃。
+        (void)exception;
         return NO;
     }
 }
