@@ -62,7 +62,12 @@ final class AppState: ObservableObject {
     }
 
     private func onEngineReady() {
-        if !token.isEmpty { engine.call("restore(\(Self.js(token)))"); engine.call("me()") }
+        if !token.isEmpty {
+            // 恢复本地 token 到引擎，再用它拉取用户信息；
+            // 是否进入大厅由 onMe 的成功回调决定（token 失效则留在登录页）。
+            engine.call("restore(\(Self.js(token)))")
+            engine.call("me()")
+        }
     }
 
     private static func js(_ s: String) -> String { EngineBridge.jsStr(s) }
@@ -87,10 +92,25 @@ final class AppState: ObservableObject {
             }
 
         case "onRestored":
+            // token 已恢复到引擎；进入大厅交给 onEngineReady 里已发出的 me() 回调处理。
             break
 
         case "onMe":
-            if o["ok"] as? Bool == true, let u = o["user"] as? [String: Any] { applyUser(u) }
+            if o["ok"] as? Bool == true, let u = o["user"] as? [String: Any] {
+                applyUser(u)
+                // 关键：App 冷启动时 token 有效 → 直接进入大厅，不再显示登录页。
+                if !token.isEmpty && (screen == .login) {
+                    screen = .lobby
+                    engine.call("listRooms()")
+                }
+            } else {
+                // token 失效：清掉本地登录态，回到登录页
+                if screen != .login {
+                    token = ""
+                    UserDefaults.standard.removeObject(forKey: "sy_token")
+                    screen = .login
+                }
+            }
 
         case "onProfile":
             if o["ok"] as? Bool == true {

@@ -2,7 +2,6 @@ import SwiftUI
 
 struct RoomView: View {
     @EnvironmentObject var state: AppState
-    @Environment(\.dismiss) var dismiss
 
     var body: some View {
         ZStack {
@@ -44,7 +43,7 @@ struct RoomView: View {
                 Text(state.latencyMs < 0 ? "连接中" : "已连接·\(state.latencyMs)ms")
                     .font(.system(size: 11)).foregroundColor(C.sub)
             }
-            Button { dismiss() } label: {
+            Button { state.leaveRoomToLobby() } label: {
                 Image(systemName: "xmark").font(.system(size: 15)).foregroundColor(C.sub)
                     .frame(width: 30, height: 30).background(C.bgCard.opacity(0.8)).cornerRadius(15)
             }

@@ -19,10 +19,12 @@ struct ShengYuApp: App {
                     .environmentObject(engine)
 
                 // 引擎 WebView 隐藏挂载（保留在视图树，避免被释放）
+                // 必须禁用点击测试，否则它仍可能拦截 SwiftUI 界面的触摸事件。
                 EngineHostView()
                     .environmentObject(engine)
                     .frame(width: 1, height: 1)
                     .opacity(0.001)
+                    .allowsHitTesting(false)
 
                 // 全局 Toast
                 if state.showToast {

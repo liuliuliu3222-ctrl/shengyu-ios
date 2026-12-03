@@ -5,7 +5,7 @@ import SwiftUI
 
 /// 引擎回调事件：Swift 层用一个闭包统一接收，SwiftUI 视图按需订阅。
 /// event 对应 engine.js 里 bridge('onXxx', obj) 的 onXxx。
-final class EngineBridge: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigationDelegate {
+final class EngineBridge: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
 
     static let shared = EngineBridge()
 
@@ -65,6 +65,7 @@ final class EngineBridge: NSObject, ObservableObject, WKScriptMessageHandler, WK
 
         let wv = WKWebView(frame: .zero, configuration: config)
         wv.navigationDelegate = self
+        wv.uiDelegate = self
         wv.isHidden = true // 隐藏引擎，UI 全部由 SwiftUI 负责
         wv.scrollView.isScrollEnabled = false
         self.webView = wv
@@ -146,6 +147,30 @@ final class EngineBridge: NSObject, ObservableObject, WKScriptMessageHandler, WK
         do {
             try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         } catch { /* ignore */ }
+    }
+
+    // MARK: - WKUIDelegate：麦克风权限只弹一次系统授权，之后自动同意网页请求
+    // iOS 上 WKWebView 的 getUserMedia 默认每次都弹"某网址想使用麦克风"，
+    // 实现此回调后：App 已获系统麦克风权限就直接 grant，不再重复弹窗。
+    func webView(_ webView: WKWebView,
+                 requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+                 initiatedByFrame frame: WKFrameInfo,
+                 type: WKMediaCaptureType,
+                 decisionHandler: @escaping (WKPermissionDecision) -> Void) {
+        switch AVAudioSession.sharedInstance().recordPermission {
+        case .granted:
+            decisionHandler(.grant)
+        case .denied:
+            decisionHandler(.deny)
+        case .undetermined:
+            // 首次：请求系统授权，用户同意后本次也 grant
+            AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
+                if granted { self?.activateAudioSession() }
+                decisionHandler(granted ? .grant : .deny)
+            }
+        @unknown default:
+            decisionHandler(.grant)
+        }
     }
 
     // MARK: - WKNavigationDelegate
