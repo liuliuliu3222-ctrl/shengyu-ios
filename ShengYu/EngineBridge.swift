@@ -486,7 +486,7 @@ final class EngineBridge: NSObject, ObservableObject {
                 connectDone = nil
                 connectTimer?.invalidate()
                 done(true)
-            } else if rttSentAt > 0, let t = msg["t"] as? Double {
+            } else if rttSentAt > 0, msg["t"] != nil {
                 let ms = max(0, Int((Date().timeIntervalSince1970 - rttSentAt) * 1000))
                 rttSentAt = 0
                 emit("onRtt", ["ms": ms])
@@ -733,7 +733,7 @@ final class EngineBridge: NSObject, ObservableObject {
         guard !audioSessionConfigured else { return }
         let s = AVAudioSession.sharedInstance()
         do {
-            try s.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth])
+            try s.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP])
         } catch {
             try? s.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
         }
@@ -798,7 +798,7 @@ final class EngineBridge: NSObject, ObservableObject {
         if let conv = converter {
             let outBuf = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: 4096)!
             var consumed = false
-            conv.convert(to: outBuf, error: nil) { status in
+            conv.convert(to: outBuf, error: nil) { _, status in
                 if consumed { status.pointee = .noDataNow }
                 else { status.pointee = .haveData; consumed = true }
                 return buffer
