@@ -24,6 +24,7 @@ struct RoomView: View {
                 header
                 noticeBar
                 seatStage
+                audienceBar
                 chatPanel
                 chatInput
                 // 键盘弹出时直接移除功能栏：输入框成为最后一个元素，会自然停在
@@ -97,6 +98,43 @@ struct RoomView: View {
             }
         }
         .padding(.top, 14)
+    }
+
+    // MARK: - 麦下用户栏：在房间里但没坐麦位的人
+    private var audienceBar: some View {
+        let onSeatIds = Set(state.seats.compactMap { $0.id })
+        let audience = state.peers.values.filter { !onSeatIds.contains($0.id) }
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 5) {
+                Image(systemName: "person.3.fill").font(.system(size: 11)).foregroundColor(C.sub)
+                Text("麦下 (\(audience.count))").font(.system(size: 12, weight: .medium)).foregroundColor(C.sub)
+                Spacer()
+            }
+            if audience.isEmpty {
+                Text("暂时没有麦下用户")
+                    .font(.system(size: 11)).foregroundColor(C.sub.opacity(0.7))
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 6)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 14) {
+                        ForEach(audience, id: \.id) { p in
+                            VStack(spacing: 5) {
+                                AvatarView(url: p.avatar, size: 42, placeholder: "🐱")
+                                    .overlay(Circle().stroke(C.stroke, lineWidth: 1))
+                                Text(p.name.isEmpty ? "用户" : p.name)
+                                    .font(.system(size: 10)).foregroundColor(C.text)
+                                    .lineLimit(1).frame(width: 46)
+                            }
+                            .onTapGesture { state.profilePeer = p }
+                        }
+                    }
+                    .padding(.horizontal, 2)
+                }
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 6)
     }
 
     private func seatCell(_ seat: Seat, size: CGFloat) -> some View {
@@ -197,7 +235,7 @@ struct RoomView: View {
         chatFocused = false   // 发送后收起键盘，功能栏随即恢复
     }
 
-    // MARK: - 底部 Dock（液态玻璃）
+    // MARK: - 底部 Dock（普通实色，无磨砂玻璃）
     private var bottomDock: some View {
         HStack(spacing: 14) {
             // 麦克风
@@ -223,8 +261,10 @@ struct RoomView: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 12)
-        // iOS 26 系统级液态玻璃胶囊
-        .glassEffect(.regular, in: Capsule())
+        // 普通实色背景，不使用磨砂/液态玻璃
+        .background(C.bgCard.opacity(0.92))
+        .cornerRadius(26)
+        .overlay(RoundedRectangle(cornerRadius: 26).stroke(C.stroke, lineWidth: 1))
         .padding(.horizontal, 24)
         .padding(.bottom, 20)
     }

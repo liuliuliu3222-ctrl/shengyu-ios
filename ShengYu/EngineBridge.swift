@@ -77,8 +77,11 @@ final class EngineBridge: NSObject, ObservableObject {
 
     override init() {
         super.init()
-        configureAudioSession()
-        setupAudioGraph()
+        // 【启动闪退修复】App 启动最早期绝不能碰音频：此刻音频会话尚未就绪、
+        // 麦克风权限可能还是 notDetermined，configureAudioSession() 里的
+        // setCategory(.playAndRecord)+setActive(true) 再叠加 audioEngine.start()
+        // 会抛 Objective-C 异常，try? 吞不掉 → 打开即闪退。
+        // 音频会话与音频引擎全部延迟到"进房 / 上麦 / 播放"时按需初始化。
         DispatchQueue.main.async { self.engineReady = true }
         NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification,
@@ -744,6 +747,9 @@ final class EngineBridge: NSObject, ObservableObject {
     }
 
     private func reactivateAudio() {
+        // 只有真正进过房、配置过会话才恢复音频。否则 App 启动时 didBecomeActive
+        // 会触发这里，在权限/会话未就绪时 setActive 抛异常导致闪退。
+        guard audioSessionConfigured && joined else { return }
         try? AVAudioSession.sharedInstance().setActive(true, options: [.notifyOthersOnDeactivation])
         if micTapInstalled {
             stopMicCapture()
