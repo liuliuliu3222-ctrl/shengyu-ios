@@ -11,10 +11,10 @@ permissions:
 
 jobs:
   build:
-    # 公共仓库使用 GitHub 托管的 macos-26（arm64，标准规格，免费不限时），
-    # 自带 Xcode 27 / iOS 26 SDK，可编译 iOS 26 的 Liquid Glass API。
-    # 注意：xcode-27 属于 xlarge 大规格 runner，免费账号排队后会被取消，故弃用。
-    runs-on: macos-26
+    # 公共仓库使用 GitHub 托管的 macOS runner（免费不限时）。
+    # macos-26-intel 为 x64 标准规格，与 arm64 池分开调度；自带 Xcode 27 / iOS 26 SDK。
+    # 若该标签仍无法分配，可切回 macos-26 / macos-latest。
+    runs-on: macos-26-intel
     timeout-minutes: 90
 
     steps:
@@ -37,7 +37,9 @@ jobs:
           swiftc --version | head -1
 
       - name: Regenerate project (keeps pbxproj in sync with Swift files)
-        run: python3 tools/gen_project.py
+        run: |
+          python3 tools/gen_project.py
+          python3 tools/make_scheme.py
 
       - name: Confirm iOS 26 deployment target
         run: |
