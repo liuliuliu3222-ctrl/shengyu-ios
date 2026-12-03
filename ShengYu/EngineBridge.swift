@@ -213,13 +213,8 @@ final class EngineBridge: NSObject, ObservableObject, WKScriptMessageHandler, WK
         stopAudioKeepAlive()
         audioKeepAlive = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             guard let self = self else { return }
-            let s = AVAudioSession.sharedInstance()
-            if !s.isActive {
-                self.activateAudioSession()
-            } else {
-                // 会话活着也周期解锁，避免 AudioContext 停在 interrupted/suspended
-                self.call("resumeAudio()")
-            }
+            // 定期重激活（幂等）并解锁 Web Audio，避免 AudioContext 停在 interrupted/suspended。
+            self.activateAudioSession()
         }
     }
     func stopAudioKeepAlive() {
