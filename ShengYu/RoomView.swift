@@ -4,6 +4,7 @@ struct RoomView: View {
     @EnvironmentObject var state: AppState
     @State private var showNoticeEdit = false
     @State private var chatText = ""
+    @State private var audienceExpanded = false
     // 输入框焦点：键盘弹出时用它隐藏底部功能栏，避免整栏被键盘一起抬高。
     @FocusState private var chatFocused: Bool
 
@@ -26,12 +27,9 @@ struct RoomView: View {
                 seatStage
                 audienceBar
                 chatPanel
-                chatInput
-                // 键盘弹出时直接移除功能栏：输入框成为最后一个元素，会自然停在
-                // 键盘上方；功能栏不再跟着一起被抬高，键盘收起后自动恢复。
-                if !chatFocused {
-                    bottomDock
-                }
+                // 底部栏：输入框在左、功能按钮在右，同一行。
+                // 键盘弹出时隐藏右侧按钮，输入框自然停在键盘上方，功能栏不被一起抬高。
+                bottomBar
             }
         }
         .animation(.easeInOut(duration: 0.18), value: chatFocused)
@@ -100,40 +98,71 @@ struct RoomView: View {
         .padding(.top, 14)
     }
 
-    // MARK: - 麦下用户栏：在房间里但没坐麦位的人
+    // MARK: - 麦下用户栏：参考样式的横向折叠条（右侧显示"N人 / 麦下"）
     private var audienceBar: some View {
         let onSeatIds = Set(state.seats.compactMap { $0.id })
         let audience = state.peers.values.filter { !onSeatIds.contains($0.id) }
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 5) {
-                Image(systemName: "person.3.fill").font(.system(size: 11)).foregroundColor(C.sub)
-                Text("麦下 (\(audience.count))").font(.system(size: 12, weight: .medium)).foregroundColor(C.sub)
-                Spacer()
-            }
-            if audience.isEmpty {
-                Text("暂时没有麦下用户")
-                    .font(.system(size: 11)).foregroundColor(C.sub.opacity(0.7))
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 6)
-            } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 14) {
-                        ForEach(audience, id: \.id) { p in
-                            VStack(spacing: 5) {
-                                AvatarView(url: p.avatar, size: 42, placeholder: "🐱")
-                                    .overlay(Circle().stroke(C.stroke, lineWidth: 1))
-                                Text(p.name.isEmpty ? "用户" : p.name)
-                                    .font(.system(size: 10)).foregroundColor(C.text)
-                                    .lineLimit(1).frame(width: 46)
+        return VStack(spacing: 6) {
+            Button { withAnimation(.easeInOut(duration: 0.18)) { audienceExpanded.toggle() } } label: {
+                HStack(spacing: 10) {
+                    // 左侧：麦下用户头像缩略（最多 5 个）
+                    if audience.isEmpty {
+                        Spacer()
+                    } else {
+                        HStack(spacing: -8) {
+                            ForEach(audience.prefix(5), id: \.id) { p in
+                                AvatarView(url: p.avatar, size: 26, placeholder: "🐱")
+                                    .overlay(Circle().stroke(C.bg, lineWidth: 1.5))
                             }
-                            .onTapGesture { state.profilePeer = p }
                         }
+                        Spacer()
                     }
-                    .padding(.horizontal, 2)
+                    // 右侧：人数 + "麦下"
+                    VStack(alignment: .trailing, spacing: 0) {
+                        Text("\(audience.count)人")
+                            .font(.system(size: 13, weight: .semibold)).foregroundColor(C.text)
+                        Text("麦下")
+                            .font(.system(size: 10)).foregroundColor(C.sub)
+                    }
+                    Image(systemName: audienceExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 11)).foregroundColor(C.sub)
+                }
+                .padding(.horizontal, 14)
+                .frame(height: 46)
+                .background(C.bgCard)
+                .cornerRadius(12)
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(C.stroke, lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+
+            // 展开后显示完整麦下成员列表
+            if audienceExpanded {
+                if audience.isEmpty {
+                    Text("暂时没有麦下用户")
+                        .font(.system(size: 11)).foregroundColor(C.sub.opacity(0.7))
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 8)
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 14) {
+                            ForEach(audience, id: \.id) { p in
+                                VStack(spacing: 5) {
+                                    AvatarView(url: p.avatar, size: 40, placeholder: "🐱")
+                                        .overlay(Circle().stroke(C.stroke, lineWidth: 1))
+                                    Text(p.name.isEmpty ? "用户" : p.name)
+                                        .font(.system(size: 10)).foregroundColor(C.text)
+                                        .lineLimit(1).frame(width: 44)
+                                }
+                                .onTapGesture { state.profilePeer = p }
+                            }
+                        }
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 6)
+                    }
                 }
             }
         }
-        .padding(.horizontal, 18)
+        .padding(.horizontal, 16)
         .padding(.top, 6)
     }
 
@@ -199,32 +228,60 @@ struct RoomView: View {
         .padding(.horizontal, 16)
     }
 
-    // MARK: - 公屏输入框
-    private var chatInput: some View {
+    // MARK: - 底部栏：输入框在左，功能按钮（关麦/扬声器/更多）在右，同一行
+    private var bottomBar: some View {
         HStack(spacing: 8) {
-            TextField("说点什么…", text: $chatText)
-                .foregroundColor(C.text)
-                .font(.system(size: 13))
-                .padding(.horizontal, 12)
-                .frame(height: 36)
-                .background(C.bgCard)
-                .cornerRadius(18)
-                .overlay(RoundedRectangle(cornerRadius: 18).stroke(C.stroke, lineWidth: 1))
-                .focused($chatFocused)
-                .onSubmit { sendChat() }
-            // 发送按钮只在输入框聚焦（键盘弹出）时显示，平时隐藏。
-            if chatFocused {
-                Button { sendChat() } label: {
-                    Image(systemName: "paperplane.fill")
-                        .font(.system(size: 15)).foregroundColor(chatText.isEmpty ? C.sub : C.green)
+            // 输入框（缩小，占据剩余宽度）
+            HStack(spacing: 6) {
+                TextField("说点什么…", text: $chatText)
+                    .foregroundColor(C.text)
+                    .font(.system(size: 13))
+                    .frame(height: 38)
+                    .focused($chatFocused)
+                    .onSubmit { sendChat() }
+                // 发送按钮只在键盘弹出时显示
+                if chatFocused {
+                    Button { sendChat() } label: {
+                        Image(systemName: "paperplane.fill")
+                            .font(.system(size: 14)).foregroundColor(chatText.isEmpty ? C.sub : C.green)
+                    }
+                    .disabled(chatText.isEmpty)
+                    .transition(.opacity.combined(with: .scale))
                 }
-                .frame(width: 34, height: 34)
-                .disabled(chatText.isEmpty)
-                .transition(.opacity.combined(with: .scale))
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 38)
+            .background(C.bgCard)
+            .cornerRadius(19)
+            .overlay(RoundedRectangle(cornerRadius: 19).stroke(C.stroke, lineWidth: 1))
+
+            // 右侧功能按钮：键盘弹出时隐藏，只留输入框
+            if !chatFocused {
+                bottomIcon(icon: state.micOn ? "mic.fill" : "mic.slash.fill",
+                           color: state.micOn ? C.green : C.red) { state.toggleMic() }
+                bottomIcon(icon: state.deafen ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                           color: state.deafen ? C.red : C.blue) { state.toggleDeafen() }
+                bottomIcon(icon: "ellipsis.circle.fill", color: C.gold) { state.showSettings = true }
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(C.bgCard.opacity(0.92))
+        .cornerRadius(22)
+        .overlay(RoundedRectangle(cornerRadius: 22).stroke(C.stroke, lineWidth: 1))
+        .padding(.horizontal, 12)
+        .padding(.bottom, 16)
+    }
+
+    private func bottomIcon(icon: String, color: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 19))
+                .foregroundColor(color)
+                .frame(width: 38, height: 38)
+                .background(C.bgCard2)
+                .cornerRadius(19)
+        }
     }
 
     private func sendChat() {
@@ -232,51 +289,7 @@ struct RoomView: View {
         guard !t.isEmpty else { return }
         state.sendChat(t)
         chatText = ""
-        chatFocused = false   // 发送后收起键盘，功能栏随即恢复
-    }
-
-    // MARK: - 底部 Dock（普通实色，无磨砂玻璃）
-    private var bottomDock: some View {
-        HStack(spacing: 14) {
-            // 麦克风
-            dockButton(icon: state.micOn ? "mic.fill" : "mic.slash.fill",
-                       color: state.micOn ? C.green : C.red,
-                       label: state.micOn ? "开麦" : "关麦") {
-                state.toggleMic()
-            }
-            // 免提/音量
-            dockButton(icon: state.deafen ? "speaker.slash.fill" : "speaker.wave.2.fill",
-                       color: state.deafen ? C.red : C.blue,
-                       label: state.deafen ? "闭麦听" : "扬声器") {
-                state.toggleDeafen()
-            }
-            // 麦位操作
-            dockButton(icon: "hand.raised.fill", color: C.purple, label: state.mySeatIndex >= 0 ? "下麦" : "上麦") {
-                if state.mySeatIndex >= 0 { state.leaveSeat() } else { state.takeSeat(firstEmptySeat()) }
-            }
-            // 更多
-            dockButton(icon: "ellipsis.circle.fill", color: C.gold, label: "更多") {
-                state.showSettings = true
-            }
-        }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 12)
-        // 普通实色背景，不使用磨砂/液态玻璃
-        .background(C.bgCard.opacity(0.92))
-        .cornerRadius(26)
-        .overlay(RoundedRectangle(cornerRadius: 26).stroke(C.stroke, lineWidth: 1))
-        .padding(.horizontal, 24)
-        .padding(.bottom, 20)
-    }
-
-    private func dockButton(icon: String, color: Color, label: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(spacing: 3) {
-                Image(systemName: icon).font(.system(size: 20)).foregroundColor(color)
-                Text(label).font(.system(size: 10)).foregroundColor(C.text)
-            }
-            .frame(width: 52)
-        }
+        chatFocused = false   // 发送后收起键盘，功能按钮随即恢复
     }
 
     private func ownerAvatar() -> String {

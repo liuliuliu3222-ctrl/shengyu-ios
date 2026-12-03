@@ -18,6 +18,7 @@
 		CA51D84B2CC2D6EFCB4118AD /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A0AD3613C98A5DE947CFFAF /* SettingsView.swift */; };
 		7CA35AE2F89BDC7E07F60FE0 /* ShengYuApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F55BB12DB19EED70E90FBFB5 /* ShengYuApp.swift */; };
 		ED3A0686984A0397FD21BF02 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CC291573C4C53EC8FC7976C /* Theme.swift */; };
+		79A57C50D5488F9C2F7CFC45 /* ObjCExceptionCatch.m in Sources */ = {isa = PBXBuildFile; fileRef = 0ABD962D376A8DAE0A526962 /* ObjCExceptionCatch.m */; };
 		DE35646AF8A7B45791C3C47F /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 32BB636196F91ED59D7A4919 /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
@@ -33,6 +34,8 @@
 		8A0AD3613C98A5DE947CFFAF /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		F55BB12DB19EED70E90FBFB5 /* ShengYuApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShengYuApp.swift; sourceTree = "<group>"; };
 		2CC291573C4C53EC8FC7976C /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
+		0ABD962D376A8DAE0A526962 /* ObjCExceptionCatch.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = ObjCExceptionCatch.m; sourceTree = "<group>"; };
+		AD66C4A46E73019F792A971C /* ShengYu-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ShengYu-Bridging-Header.h; sourceTree = "<group>"; };
 		CAF9B6B99962BF5C22648242 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		32BB636196F91ED59D7A4919 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		F5BF48AA40CAD7891EB709FC /* ShengYu.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ShengYu.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -71,6 +74,8 @@
 				8A0AD3613C98A5DE947CFFAF /* SettingsView.swift */,
 				F55BB12DB19EED70E90FBFB5 /* ShengYuApp.swift */,
 				2CC291573C4C53EC8FC7976C /* Theme.swift */,
+				0ABD962D376A8DAE0A526962 /* ObjCExceptionCatch.m */,
+				AD66C4A46E73019F792A971C /* ShengYu-Bridging-Header.h */,
 				CAF9B6B99962BF5C22648242 /* Info.plist */,
 				32BB636196F91ED59D7A4919 /* Assets.xcassets */,
 			);
@@ -166,6 +171,7 @@
 				CA51D84B2CC2D6EFCB4118AD /* SettingsView.swift in Sources */,
 				7CA35AE2F89BDC7E07F60FE0 /* ShengYuApp.swift in Sources */,
 				ED3A0686984A0397FD21BF02 /* Theme.swift in Sources */,
+				79A57C50D5488F9C2F7CFC45 /* ObjCExceptionCatch.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -294,6 +300,8 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
+				SWIFT_OBJC_BRIDGING_HEADER = ShengYu/ShengYu-Bridging-Header.h;
+
 				CURRENT_PROJECT_VERSION = 61;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -314,6 +322,8 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
+				SWIFT_OBJC_BRIDGING_HEADER = ShengYu/ShengYu-Bridging-Header.h;
+
 				CURRENT_PROJECT_VERSION = 61;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;

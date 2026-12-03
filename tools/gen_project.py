@@ -82,6 +82,10 @@ def main() -> int:
     if not swift_files:
         print("no swift files", file=sys.stderr)
         return 1
+    # Objective-C 异常捕获层：AVAudioEngine 抛 NSException 时用 @try/@catch 兜住，
+    # 避免ative 音频操作导致启动/收流时闪退。
+    objc_files = sorted(f for f in os.listdir(SRC) if f.endswith(".m"))
+    has_bridge = os.path.exists(os.path.join(SRC, "ShengYu-Bridging-Header.h"))
 
     os.makedirs(PROJECT, exist_ok=True)
 
@@ -125,6 +129,26 @@ def main() -> int:
     sources_entries = "".join(
         f'\t\t\t\t{fid("buildfile:" + name)} /* {name} in Sources */,\n' for name in swift_files
     )
+
+    # 把 .m 文件加进 PBXFileReference / PBXBuildFile / group / Sources
+    for name in objc_files:
+        ref = fid("fileref:" + name)
+        build = fid("buildfile:" + name)
+        file_refs.append(
+            f'\t\t{ref} /* {name} */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = {name}; sourceTree = "<group>"; }};\n'
+        )
+        build_files.append(
+            f'\t\t{build} /* {name} in Sources */ = {{isa = PBXBuildFile; fileRef = {ref} /* {name} */; }};\n'
+        )
+        group_children.append(f'\t\t\t\t{ref} /* {name} */,\n')
+        sources_entries += f'\t\t\t\t{build} /* {name} in Sources */,\n'
+    # 桥接头加入 group（仅引用，不参与编译）
+    if has_bridge:
+        bridge_ref = fid("fileref:bridge")
+        file_refs.append(
+            f'\t\t{bridge_ref} /* ShengYu-Bridging-Header.h */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ShengYu-Bridging-Header.h; sourceTree = "<group>"; }};\n'
+        )
+        group_children.append(f'\t\t\t\t{bridge_ref} /* ShengYu-Bridging-Header.h */,\n')
 
     file_refs.append(
         f'\t\t{info_ref} /* Info.plist */ = {{isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; }};\n'
@@ -210,8 +234,13 @@ def main() -> int:
 \t\t\t\tVALIDATE_PRODUCT = YES;
 """
 
+    bridge_setting = (
+        f'\t\t\t\tSWIFT_OBJC_BRIDGING_HEADER = {TARGET}/ShengYu-Bridging-Header.h;\n'
+        if has_bridge else ""
+    )
     target_settings = f"""\t\t\t\tASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 \t\t\t\tCODE_SIGN_STYLE = Automatic;
+{bridge_setting}
 \t\t\t\tCURRENT_PROJECT_VERSION = 61;
 \t\t\t\tENABLE_PREVIEWS = YES;
 \t\t\t\tGENERATE_INFOPLIST_FILE = NO;

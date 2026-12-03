@@ -98,6 +98,14 @@ final class EngineBridge: NSObject, ObservableObject {
         ) { [weak self] _ in self?.reactivateAudio() }
     }
 
+    /// AVAudioEngine / AVAudioSession 的方法在引擎状态异常（被中断、权限未定、
+    /// 路由切换、重复 attach 等）时会抛 Objective-C NSException，Swift 的 try? 无法捕获，
+    /// 会导致 App 直接闪退（典型症状：别人进房开麦后我这边瞬间退出）。
+    /// 用 ObjCExceptionCatch 的 @try/@catch 兜住，音频异常时静默降级而绝不崩溃。
+    private func guardedAudio(_ block: () -> Void) {
+        _ = ObjCExceptionCatch.tryBlock(block, error: nil)
+    }
+
     // MARK: - 事件回传（与 engine.js bridge 一致，始终主线程）
     private func emit(_ event: String, _ obj: [String: Any] = [:]) {
         var json = "{}"
@@ -734,15 +742,17 @@ final class EngineBridge: NSObject, ObservableObject {
     // MARK: - 音频会话（只配置一次）
     private func configureAudioSession() {
         guard !audioSessionConfigured else { return }
-        let s = AVAudioSession.sharedInstance()
-        do {
-            try s.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP])
-        } catch {
-            try? s.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+        guardedAudio {
+            let s = AVAudioSession.sharedInstance()
+            do {
+                try s.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP])
+            } catch {
+                try? s.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+            }
+            try? s.setPreferredSampleRate(sampleRate)
+            try? s.setPreferredIOBufferDuration(0.02)
+            try? s.setActive(true, options: [.notifyOthersOnDeactivation])
         }
-        try? s.setPreferredSampleRate(sampleRate)
-        try? s.setPreferredIOBufferDuration(0.02)
-        try? s.setActive(true, options: [.notifyOthersOnDeactivation])
         audioSessionConfigured = true
     }
 
@@ -750,7 +760,9 @@ final class EngineBridge: NSObject, ObservableObject {
         // 只有真正进过房、配置过会话才恢复音频。否则 App 启动时 didBecomeActive
         // 会触发这里，在权限/会话未就绪时 setActive 抛异常导致闪退。
         guard audioSessionConfigured && joined else { return }
-        try? AVAudioSession.sharedInstance().setActive(true, options: [.notifyOthersOnDeactivation])
+        guardedAudio {
+            try? AVAudioSession.sharedInstance().setActive(true, options: [.notifyOthersOnDeactivation])
+        }
         if micTapInstalled {
             stopMicCapture()
             applyMicCapture()
@@ -777,22 +789,26 @@ final class EngineBridge: NSObject, ObservableObject {
     private func startMicCapture() {
         configureAudioSession()
         if micTapInstalled { return }
-        let input = audioEngine.inputNode
-        let hw = input.inputFormat(forBus: 0)
-        let target = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
-        inputFormat = target
-        converter = (hw.sampleRate != sampleRate || hw.channelCount != 1)
-            ? AVAudioConverter(from: hw, to: target) : nil
-        input.installTap(onBus: 0, bufferSize: 1024, format: hw) { [weak self] buf, _ in
-            self?.onCaptured(buffer: buf)
+        guardedAudio {
+            let input = audioEngine.inputNode
+            let hw = input.inputFormat(forBus: 0)
+            // 权限未授权时 inputFormat 可能为 0 采样率，直接安装 tap 会抛异常
+            guard hw.sampleRate > 0, hw.channelCount > 0 else { return }
+            let target = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
+            inputFormat = target
+            converter = (hw.sampleRate != sampleRate || hw.channelCount != 1)
+                ? AVAudioConverter(from: hw, to: target) : nil
+            input.installTap(onBus: 0, bufferSize: 1024, format: hw) { [weak self] buf, _ in
+                self?.onCaptured(buffer: buf)
+            }
+            micTapInstalled = true
+            if !audioEngine.isRunning { try? audioEngine.start() }
         }
-        micTapInstalled = true
-        if !audioEngine.isRunning { try? audioEngine.start() }
     }
 
     private func stopMicCapture() {
         if micTapInstalled {
-            audioEngine.inputNode.removeTap(onBus: 0)
+            guardedAudio { audioEngine.inputNode.removeTap(onBus: 0) }
             micTapInstalled = false
         }
         levelLock.lock(); selfLevel = 0; levelLock.unlock()
@@ -801,8 +817,7 @@ final class EngineBridge: NSObject, ObservableObject {
     private func onCaptured(buffer: AVAudioPCMBuffer) {
         let target = inputFormat ?? playbackFormat
         var pcm: [Float] = []
-        if let conv = converter {
-            let outBuf = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: 4096)!
+        if let conv = converter, let outBuf = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: 4096) {
             var consumed = false
             conv.convert(to: outBuf, error: nil) { _, status in
                 if consumed { status.pointee = .noDataNow }
@@ -867,18 +882,22 @@ final class EngineBridge: NSObject, ObservableObject {
 
     private func ensurePlayer(for id: String) {
         if playerNodes[id] != nil { return }
-        let node = AVAudioPlayerNode()
-        audioEngine.attach(node)
-        audioEngine.connect(node, to: audioEngine.mainMixerNode, format: playbackFormat)
-        playerNodes[id] = node
-        if !audioEngine.isRunning { try? audioEngine.start() }
-        node.play()
+        guardedAudio {
+            let node = AVAudioPlayerNode()
+            audioEngine.attach(node)
+            audioEngine.connect(node, to: audioEngine.mainMixerNode, format: playbackFormat)
+            playerNodes[id] = node
+            if !audioEngine.isRunning { try? audioEngine.start() }
+            node.play()
+        }
     }
 
     private func removePlayer(for id: String) {
         guard let node = playerNodes.removeValue(forKey: id) else { return }
-        node.stop()
-        audioEngine.detach(node)
+        guardedAudio {
+            node.stop()
+            audioEngine.detach(node)
+        }
     }
 
     private func flushPlayback(from: String) {
@@ -902,13 +921,15 @@ final class EngineBridge: NSObject, ObservableObject {
         guard !toPlay.isEmpty else { return }
 
         let gain: Float = deafen ? 0 : Float(volume) / 100.0
-        let buf = AVAudioPCMBuffer(pcmFormat: playbackFormat, frameCapacity: AVAudioFrameCount(toPlay.count))!
-        buf.frameLength = AVAudioFrameCount(toPlay.count)
-        if let ch = buf.floatChannelData {
-            for i in 0..<toPlay.count { ch[0][i] = toPlay[i] * gain }
+        guardedAudio {
+            guard let buf = AVAudioPCMBuffer(pcmFormat: playbackFormat, frameCapacity: AVAudioFrameCount(toPlay.count)) else { return }
+            buf.frameLength = AVAudioFrameCount(toPlay.count)
+            if let ch = buf.floatChannelData {
+                for i in 0..<toPlay.count { ch[0][i] = toPlay[i] * gain }
+            }
+            ensurePlayer(for: from)
+            playerNodes[from]?.scheduleBuffer(buf, at: nil, options: [], completionHandler: nil)
         }
-        ensurePlayer(for: from)
-        playerNodes[from]?.scheduleBuffer(buf, at: nil, options: [], completionHandler: nil)
     }
 
     // MARK: - 电平定时器（120ms 上报，与 engine.js 一致）
