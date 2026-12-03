@@ -2,6 +2,8 @@ import SwiftUI
 
 struct RoomView: View {
     @EnvironmentObject var state: AppState
+    @State private var showNoticeEdit = false
+    @State private var chatText = ""
 
     var body: some View {
         ZStack {
@@ -21,11 +23,13 @@ struct RoomView: View {
                 noticeBar
                 seatStage
                 chatPanel
+                chatInput
                 bottomDock
             }
         }
         .sheet(isPresented: $state.showDiagnose) { DiagnoseSheet() }
         .sheet(item: $state.profilePeer) { p in ProfileSheet(peer: p) }
+        .sheet(isPresented: $showNoticeEdit) { NoticeEditSheet() }
     }
 
     // MARK: - 顶部
@@ -58,7 +62,7 @@ struct RoomView: View {
             Text(state.notice).font(.system(size: 12)).foregroundColor(C.gold).lineLimit(1)
             Spacer()
             if isOwnerOrAdmin() {
-                Button { state.setNotice(state.notice) } label: {
+                Button { showNoticeEdit = true } label: {
                     Image(systemName: "pencil").font(.system(size: 11)).foregroundColor(C.sub)
                 }
             }
@@ -146,6 +150,36 @@ struct RoomView: View {
             }
         }
         .padding(.horizontal, 16)
+    }
+
+    // MARK: - 公屏输入框
+    private var chatInput: some View {
+        HStack(spacing: 8) {
+            TextField("说点什么…", text: $chatText)
+                .foregroundColor(C.text)
+                .font(.system(size: 13))
+                .padding(.horizontal, 12)
+                .frame(height: 36)
+                .background(C.bgCard)
+                .cornerRadius(18)
+                .overlay(RoundedRectangle(cornerRadius: 18).stroke(C.stroke, lineWidth: 1))
+                .onSubmit { sendChat() }
+            Button { sendChat() } label: {
+                Image(systemName: "paperplane.fill")
+                    .font(.system(size: 15)).foregroundColor(chatText.isEmpty ? C.sub : C.green)
+            }
+            .frame(width: 34, height: 34)
+            .disabled(chatText.isEmpty)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+    }
+
+    private func sendChat() {
+        let t = chatText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        state.sendChat(t)
+        chatText = ""
     }
 
     // MARK: - 底部 Dock（液态玻璃）

@@ -159,6 +159,8 @@ final class EngineBridge: NSObject, ObservableObject, WKScriptMessageHandler, WK
                  decisionHandler: @escaping (WKPermissionDecision) -> Void) {
         switch AVAudioSession.sharedInstance().recordPermission {
         case .granted:
+            // 已授权也必须确保音频会话处于 playAndRecord，否则采集轨静音。
+            self.activateAudioSession()
             decisionHandler(.grant)
         case .denied:
             decisionHandler(.deny)

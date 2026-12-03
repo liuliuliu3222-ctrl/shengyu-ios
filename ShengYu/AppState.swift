@@ -8,8 +8,10 @@ final class AppState: ObservableObject {
     static let shared = AppState()
 
     // 导航
-    enum Screen { case login, lobby, room, me }
-    @Published var screen: Screen = .login
+    // launching：冷启动过渡态。先显示启动页，等引擎恢复登录态后再决定去大厅还是登录，
+    // 避免"闪一下登录页再自动进大厅"。
+    enum Screen { case launching, login, lobby, room, me }
+    @Published var screen: Screen = .launching
 
     // 认证 / 资料
     @Published var token: String = UserDefaults.standard.string(forKey: "sy_token") ?? ""
@@ -21,9 +23,11 @@ final class AppState: ObservableObject {
     @Published var rooms: [RoomInfo] = []
 
     // 房间
+    static let defaultNotice = "欢迎进入房间，见到你真开心～"
+
     @Published var roomCode: String = ""
     @Published var roomName: String = ""
-    @Published var notice: String = "欢迎进入房间，见到你真开心～"
+    @Published var notice: String = AppState.defaultNotice
     @Published var roomBgURL: String = ""
     @Published var roomPublished: Bool = false
     @Published var selfId: String = ""
@@ -64,9 +68,20 @@ final class AppState: ObservableObject {
     private func onEngineReady() {
         if !token.isEmpty {
             // 恢复本地 token 到引擎，再用它拉取用户信息；
-            // 是否进入大厅由 onMe 的成功回调决定（token 失效则留在登录页）。
+            // 是否进入大厅由 onMe 的成功回调决定（token 失效则回登录页）。
             engine.call("restore(\(Self.js(token)))")
             engine.call("me()")
+        } else {
+            // 没有本地登录态：直接进入登录页（不发 me，避免无谓请求）
+            screen = .login
+        }
+        // 超时兜底：引擎页面若因网络等原因迟迟不回调，不能永远卡在启动页。
+        // 有 token 时乐观进大厅（引擎稍后仍会按 me 结果纠正），无 token 去登录页。
+        let hadToken = !token.isEmpty
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            guard let s = self, s.screen == .launching else { return }
+            s.screen = hadToken ? .lobby : .login
+            if hadToken { s.engine.call("listRooms()") }
         }
     }
 
@@ -98,19 +113,33 @@ final class AppState: ObservableObject {
         case "onMe":
             if o["ok"] as? Bool == true, let u = o["user"] as? [String: Any] {
                 applyUser(u)
-                // 关键：App 冷启动时 token 有效 → 直接进入大厅，不再显示登录页。
-                if !token.isEmpty && (screen == .login) {
+                // 冷启动 token 有效 → 直接进大厅（launching/login 都覆盖）。
+                if !token.isEmpty && (screen == .launching || screen == .login) {
                     screen = .lobby
                     engine.call("listRooms()")
                 }
             } else {
                 // token 失效：清掉本地登录态，回到登录页
-                if screen != .login {
-                    token = ""
-                    UserDefaults.standard.removeObject(forKey: "sy_token")
-                    screen = .login
-                }
+                token = ""
+                UserDefaults.standard.removeObject(forKey: "sy_token")
+                screen = .login
             }
+
+        case "onAuthFailed":
+            // WS 连接阶段发现 token 失效：清登录态回登录页并提示
+            token = ""
+            UserDefaults.standard.removeObject(forKey: "sy_token")
+            if screen == .room { leaveRoomToLobby() }
+            screen = .login
+            showMsg(o["msg"] as? String ?? "登录已失效，请重新登录")
+
+        case "onTokenRenewed":
+            // 引擎自动续期了 token：落盘保存，避免下次冷启动用了过期 token
+            if let t = o["token"] as? String, !t.isEmpty {
+                token = t
+                UserDefaults.standard.set(t, forKey: "sy_token")
+            }
+            if let u = o["user"] as? [String: Any] { applyUser(u) }
 
         case "onProfile":
             if o["ok"] as? Bool == true {
@@ -157,7 +186,9 @@ final class AppState: ObservableObject {
             } else { showMsg("背景上传失败") }
 
         case "onNotice":
-            notice = o["text"] as? String ?? ""
+            // 房间未设置公告时服务端返回空串，此时显示默认欢迎语而不是空白。
+            let t = o["text"] as? String ?? ""
+            notice = t.isEmpty ? AppState.defaultNotice : t
 
         case "onJoined":
             selfId = o["selfId"] as? String ?? ""
@@ -229,7 +260,12 @@ final class AppState: ObservableObject {
             else { showMsg(o["on"] as? Bool == true ? "你被禁言，无法发言" : "已解除你的禁言") }
 
         case "onMicState":
-            if o["locked"] as? Bool == true { micOn = o["on"] as? Bool ?? micOn }
+            // 引擎是麦克风的唯一权威。必须无条件采纳引擎回传的 on，
+            // 否则当引擎因"未上麦/被禁麦"拒绝开麦时，iOS 本地 toggle 过的 micOn
+            // 会与引擎实际状态不一致，表现为"点了开麦却一直打不开"。
+            if let on = o["on"] as? Bool { micOn = on }
+            if let locked = o["locked"] as? Bool { forceMuted = locked }
+            if let onSeat = o["onSeat"] as? Bool, !onSeat { micOn = false }
 
         case "onSeatChanged":
             let kicked = o["kicked"] as? Bool ?? false
@@ -240,6 +276,18 @@ final class AppState: ObservableObject {
         case "onEarMonitor":
             earMonitor = o["on"] as? Bool ?? false
             showMsg(earMonitor ? "耳返已开启（请戴耳机）" : "耳返已关闭")
+
+        case "onDeafen":
+            if let on = o["on"] as? Bool { deafen = on }
+
+        case "onVolume":
+            if let v = o["v"] as? NSNumber { volume = v.intValue }
+
+        case "onYouAreMember":
+            myRole = "member"
+
+        case "onAudioResumed":
+            break
 
         case "onKicked":
             showMsg("你被 \(o["by"] as? String ?? "房主") 移出房间")
@@ -384,6 +432,9 @@ final class AppState: ObservableObject {
 
     func doJoin(_ room: String) {
         roomCode = room
+        // 关键：进房前先激活 AVAudioSession 为 playAndRecord，
+        // 否则引擎 join() 里的 getUserMedia 拿到的采集轨在 iOS 上是静音的。
+        engine.activateAudioSession()
         engine.call("join(\(Self.js(room)))")
     }
 

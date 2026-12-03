@@ -49,6 +49,24 @@ struct ShengYuApp: App {
     }
 }
 
+/// 冷启动过渡页：在引擎恢复登录态期间显示，避免闪现登录页。
+struct LaunchView: View {
+    var body: some View {
+        VStack(spacing: 18) {
+            ZStack {
+                Circle().fill(C.green.opacity(0.15)).frame(width: 92, height: 92)
+                Image(systemName: "waveform")
+                    .font(.system(size: 44, weight: .semibold))
+                    .foregroundColor(C.green)
+            }
+            Text("声域").font(.system(size: 30, weight: .bold)).foregroundColor(C.text)
+            ProgressView().tint(C.green).scaleEffect(1.1)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(C.bg.ignoresSafeArea())
+    }
+}
+
 /// 隐藏的 WKWebView 宿主（用 UIViewRepresentable 挂到视图树）
 struct EngineHostView: UIViewRepresentable {
     @EnvironmentObject var engine: EngineBridge

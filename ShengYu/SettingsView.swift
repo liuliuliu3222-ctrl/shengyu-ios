@@ -154,18 +154,34 @@ struct ProfileSheet: View {
                 RoleBadge(role: peer.role)
 
                 if isOwnerOrAdmin() && peer.id != state.selfId {
-                    HStack(spacing: 10) {
-                        Button { state.mute(peer.id, on: !peer.mic); dismiss() } label: {
-                            Text(peer.mic ? "禁麦" : "解麦").font(.system(size: 13)).foregroundColor(C.gold)
-                                .padding(.horizontal, 12).padding(.vertical, 8).background(C.gold.opacity(0.12)).cornerRadius(8)
+                    VStack(spacing: 10) {
+                        HStack(spacing: 10) {
+                            Button { state.mute(peer.id, on: !peer.mic); dismiss() } label: {
+                                Text(peer.mic ? "禁麦" : "解麦").font(.system(size: 13)).foregroundColor(C.gold)
+                                    .padding(.horizontal, 12).padding(.vertical, 8).background(C.gold.opacity(0.12)).cornerRadius(8)
+                            }
+                            Button { state.ban(peer.id, on: !peer.chatBanned); dismiss() } label: {
+                                Text(peer.chatBanned ? "解禁言" : "禁言").font(.system(size: 13)).foregroundColor(C.red)
+                                    .padding(.horizontal, 12).padding(.vertical, 8).background(C.red.opacity(0.12)).cornerRadius(8)
+                            }
+                            Button { state.kick(peer.id); dismiss() } label: {
+                                Text("移出").font(.system(size: 13)).foregroundColor(C.red)
+                                    .padding(.horizontal, 12).padding(.vertical, 8).background(C.red.opacity(0.12)).cornerRadius(8)
+                            }
                         }
-                        Button { state.ban(peer.id, on: !peer.chatBanned); dismiss() } label: {
-                            Text(peer.chatBanned ? "解禁言" : "禁言").font(.system(size: 13)).foregroundColor(C.red)
-                                .padding(.horizontal, 12).padding(.vertical, 8).background(C.red.opacity(0.12)).cornerRadius(8)
-                        }
-                        Button { state.kick(peer.id); dismiss() } label: {
-                            Text("移出").font(.system(size: 13)).foregroundColor(C.red)
-                                .padding(.horizontal, 12).padding(.vertical, 8).background(C.red.opacity(0.12)).cornerRadius(8)
+                        HStack(spacing: 10) {
+                            Button { state.assignSeat(peer.id, firstEmptySeat()); dismiss() } label: {
+                                Text("抱上麦").font(.system(size: 13)).foregroundColor(C.green)
+                                    .padding(.horizontal, 12).padding(.vertical, 8).background(C.green.opacity(0.12)).cornerRadius(8)
+                            }
+                            Button { state.removeSeat(peer.id); dismiss() } label: {
+                                Text("抱下麦").font(.system(size: 13)).foregroundColor(C.blue)
+                                    .padding(.horizontal, 12).padding(.vertical, 8).background(C.blue.opacity(0.12)).cornerRadius(8)
+                            }
+                            Button { state.setRole(peer.id, role: peer.role == "admin" ? "member" : "admin"); dismiss() } label: {
+                                Text(peer.role == "admin" ? "撤管理员" : "设管理员").font(.system(size: 13)).foregroundColor(C.purple)
+                                    .padding(.horizontal, 12).padding(.vertical, 8).background(C.purple.opacity(0.12)).cornerRadius(8)
+                            }
                         }
                     }
                 }
@@ -176,4 +192,60 @@ struct ProfileSheet: View {
         }
     }
     private func isOwnerOrAdmin() -> Bool { state.myRole == "owner" || state.myRole == "admin" }
+    private func firstEmptySeat() -> Int {
+        for i in 1..<9 { if state.seats[i].id == nil { return i } }
+        return 1
+    }
+}
+
+/// 房间公告编辑（房主/管理员）：输入后走引擎 setNotice 实时广播 + HTTP 持久化。
+struct NoticeEditSheet: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) var dismiss
+    @State private var text = ""
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 14) {
+                TextField("输入房间公告（最多60字）", text: $text, axis: .vertical)
+                    .foregroundColor(C.text)
+                    .lineLimit(1...3)
+                    .padding(12)
+                    .background(C.bgCard)
+                    .cornerRadius(10)
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(C.stroke, lineWidth: 1))
+
+                Button {
+                    let t = String(text.prefix(60))
+                    state.setNotice(t.isEmpty ? AppState.defaultNotice : t)
+                    dismiss()
+                } label: {
+                    Text("保存公告").font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(.white).frame(maxWidth: .infinity).frame(height: 44)
+                        .background(C.green).cornerRadius(11)
+                }
+
+                Button {
+                    state.setNotice("")
+                    dismiss()
+                } label: {
+                    Text("恢复默认欢迎语").font(.system(size: 13)).foregroundColor(C.sub)
+                }
+
+                Spacer()
+            }
+            .padding(16)
+            .background(C.bg)
+            .navigationTitle("编辑公告")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("取消") { dismiss() }.foregroundColor(C.sub)
+                }
+            }
+        }
+        .onAppear {
+            text = state.notice == AppState.defaultNotice ? "" : state.notice
+        }
+    }
 }

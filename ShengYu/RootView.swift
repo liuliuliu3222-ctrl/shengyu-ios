@@ -5,6 +5,7 @@ struct RootView: View {
     var body: some View {
         Group {
             switch state.screen {
+            case .launching: LaunchView()
             case .login:  LoginView()
             case .lobby:  LobbyView()
             case .room:   RoomView()
