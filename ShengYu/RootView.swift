@@ -1,0 +1,15 @@
+import SwiftUI
+
+struct RootView: View {
+    @EnvironmentObject var state: AppState
+    var body: some View {
+        Group {
+            switch state.screen {
+            case .login:  LoginView()
+            case .lobby:  LobbyView()
+            case .room:   RoomView()
+            }
+        }
+        .background(C.bg.ignoresSafeArea())
+    }
+}

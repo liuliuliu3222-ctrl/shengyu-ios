@@ -1,0 +1,381 @@
+import Foundation
+import SwiftUI
+import Combine
+
+/// 全局状态：接收引擎事件，驱动所有 SwiftUI 界面。
+final class AppState: ObservableObject {
+
+    static let shared = AppState()
+
+    // 导航
+    enum Screen { case login, lobby, room, me }
+    @Published var screen: Screen = .login
+
+    // 认证 / 资料
+    @Published var token: String = UserDefaults.standard.string(forKey: "sy_token") ?? ""
+    @Published var me = UserInfo()
+    @Published var myRole: String = "member"
+    @Published var myRoomCode: String = UserDefaults.standard.string(forKey: "sy_roomcode") ?? ""
+
+    // 大厅
+    @Published var rooms: [RoomInfo] = []
+
+    // 房间
+    @Published var roomCode: String = ""
+    @Published var roomName: String = ""
+    @Published var notice: String = "欢迎进入房间，见到你真开心～"
+    @Published var roomBgURL: String = ""
+    @Published var roomPublished: Bool = false
+    @Published var selfId: String = ""
+    @Published var peers: [String: Peer] = [:]
+    @Published var seats: [Seat] = (0..<9).map { Seat(index: $0) }
+    @Published var chats: [ChatMessage] = []
+    @Published var latencyMs: Int = -1
+    @Published var connOK: Bool = false
+
+    // 麦 / 音量
+    @Published var micOn: Bool = false
+    @Published var forceMuted: Bool = false
+    @Published var deafen: Bool = false
+    @Published var earMonitor: Bool = false
+    @Published var volume: Int = 80
+
+    // UI 提示
+    @Published var toast: String = ""
+    @Published var showToast: Bool = false
+    @Published var diagnoseText: String = ""
+    @Published var showDiagnose: Bool = false
+    @Published var profilePeer: Peer? = nil     // 点头像弹出的资料卡
+    @Published var showSettings: Bool = false
+
+    private var toastWork: DispatchWorkItem?
+    private let engine = EngineBridge.shared
+    private var cancellable: AnyCancellable?
+
+    init() {
+        cancellable = engine.$engineReady.receive(on: DispatchQueue.main).sink { [weak self] ready in
+            if ready { self?.onEngineReady() }
+        }
+        engine.onEvent = { [weak self] event, json in
+            DispatchQueue.main.async { self?.handle(event, parseJSON(json)) }
+        }
+    }
+
+    private func onEngineReady() {
+        if !token.isEmpty { engine.call("restore(\(Self.js(token)))"); engine.call("me()") }
+    }
+
+    private static func js(_ s: String) -> String { EngineBridge.jsStr(s) }
+
+    // MARK: - 事件分发
+    private func handle(_ event: String, _ o: [String: Any]) {
+        switch event {
+
+        case "onEngineReady": break
+
+        case "onAuth":
+            if o["ok"] as? Bool == true,
+               let t = o["token"] as? String,
+               let u = o["user"] as? [String: Any] {
+                token = t
+                UserDefaults.standard.set(t, forKey: "sy_token")
+                applyUser(u)
+                screen = .lobby
+                engine.call("listRooms()")
+            } else {
+                showMsg("认证失败：\(o["error"] as? String ?? "")")
+            }
+
+        case "onRestored":
+            break
+
+        case "onMe":
+            if o["ok"] as? Bool == true, let u = o["user"] as? [String: Any] { applyUser(u) }
+
+        case "onProfile":
+            if o["ok"] as? Bool == true {
+                if let u = o["user"] as? [String: Any] { applyUser(u) }
+                showMsg("资料已保存")
+            } else { showMsg("保存失败：\(o["error"] as? String ?? "")") }
+
+        case "onAvatar":
+            if o["ok"] as? Bool == true {
+                if let u = o["user"] as? [String: Any] { applyUser(u) }
+                showMsg("头像已更新")
+            } else { showMsg("头像上传失败") }
+
+        case "onLoggedOut":
+            token = ""
+            UserDefaults.standard.removeObject(forKey: "sy_token")
+            screen = .login
+
+        case "onRooms":
+            if let arr = o["rooms"] as? [[String: Any]] {
+                rooms = arr.compactMap { r in
+                    guard let room = r["room"] as? String else { return nil }
+                    return RoomInfo(room: room,
+                                    name: r["name"] as? String ?? "",
+                                    count: (r["count"] as? NSNumber)?.intValue ?? 0,
+                                    owner: r["owner"] as? String ?? "")
+                }
+            }
+
+        case "onRoomCheck":
+            if o["exists"] as? Bool == true {
+                if let room = o["room"] as? String { doJoin(room) }
+            } else {
+                showMsg("房间不存在，请确认房间号是否正确")
+            }
+
+        case "onRoomBg":
+            roomBgURL = o["url"] as? String ?? ""
+
+        case "onRoomBgUploaded":
+            if o["ok"] as? Bool == true {
+                roomBgURL = o["url"] as? String ?? ""
+                showMsg((roomBgURL.isEmpty) ? "已恢复默认背景" : "房间背景已更新")
+            } else { showMsg("背景上传失败") }
+
+        case "onNotice":
+            notice = o["text"] as? String ?? ""
+
+        case "onJoined":
+            selfId = o["selfId"] as? String ?? ""
+            myRole = o["role"] as? String ?? "member"
+            roomPublished = o["published"] as? Bool ?? false
+            roomCode = o["room"] as? String ?? roomCode
+            if let rn = o["roomName"] as? String, !rn.isEmpty { roomName = rn }
+            latencyMs = -1
+            applyMembers(o["members"] as? [[String: Any]])
+            applySeats(o["seats"] as? [[String: Any]])
+            screen = .room
+            engine.activateAudioSession()
+            engine.call("ping()")
+            engine.call("getNotice(\(Self.js(roomCode)))")
+            engine.call("getRoomBg(\(Self.js(roomCode)))")
+
+        case "onJoinError":
+            showMsg("进房失败：\(o["error"] as? String ?? "")")
+
+        case "onJoinDenied":
+            showMsg(o["msg"] as? String ?? "无法进入房间")
+            screen = .lobby
+
+        case "onPong":
+            if let r = o["role"] as? String, !r.isEmpty { myRole = r }
+            if let ps = o["seats"] as? [[String: Any]] { applySeats(ps) }
+
+        case "onPeerJoined":
+            if let p = o["peer"] as? [String: Any] {
+                let peer = parsePeer(p)
+                peers[peer.id] = peer
+            }
+
+        case "onPeerLeft":
+            if let id = o["id"] as? String { peers.removeValue(forKey: id) }
+
+        case "onRoomState":
+            if let rn = o["roomName"] as? String, !rn.isEmpty { roomName = rn }
+            if let r = o["myRole"] as? String { myRole = r }
+            applyMembers(o["members"] as? [[String: Any]])
+            applySeats(o["seats"] as? [[String: Any]])
+
+        case "onSeatState":
+            if let ps = o["seats"] as? [[String: Any]] { applySeats(ps) }
+
+        case "onMicUpdate":
+            if let id = o["id"] as? String, var p = peers[id] {
+                p.mic = o["on"] as? Bool ?? false
+                peers[id] = p
+            }
+
+        case "onPublish":
+            roomPublished = o["on"] as? Bool ?? false
+            if let rn = o["roomName"] as? String, !rn.isEmpty { roomName = rn }
+            showMsg(roomPublished ? "房间已发布，大厅可见" : "已取消发布，大厅不再显示")
+            engine.call("listRooms()")
+
+        case "onYouAreOwner":
+            myRole = "owner"
+            showMsg("你已成为房主")
+
+        case "onForceMuted":
+            forceMuted = o["on"] as? Bool ?? false
+            micOn = forceMuted ? false : micOn
+            showMsg(forceMuted ? "你被房主禁麦，无法自行开麦" : "房主解除了你的禁麦")
+
+        case "onChatBanned":
+            if let reason = o["reason"] as? String, !reason.isEmpty { showMsg(reason) }
+            else { showMsg(o["on"] as? Bool == true ? "你被禁言，无法发言" : "已解除你的禁言") }
+
+        case "onMicState":
+            if o["locked"] as? Bool == true { micOn = o["on"] as? Bool ?? micOn }
+
+        case "onSeatChanged":
+            let kicked = o["kicked"] as? Bool ?? false
+            let idx = (o["index"] as? NSNumber)?.intValue ?? -1
+            showMsg(kicked ? (idx < 0 ? "你被抱下麦了" : "你原来的麦位被占用")
+                           : "\(o["by"] as? String ?? "房主") 抱你上了 \(idx) 麦")
+
+        case "onEarMonitor":
+            earMonitor = o["on"] as? Bool ?? false
+            showMsg(earMonitor ? "耳返已开启（请戴耳机）" : "耳返已关闭")
+
+        case "onKicked":
+            showMsg("你被 \(o["by"] as? String ?? "房主") 移出房间")
+            leaveRoomToLobby()
+
+        case "onLeft":
+            leaveRoomToLobby()
+
+        case "onChat":
+            chats.append(ChatMessage(name: o["name"] as? String ?? "",
+                                     text: o["text"] as? String ?? "",
+                                     system: o["system"] as? Bool ?? false,
+                                     selfSend: o["self"] as? Bool ?? false))
+            if chats.count > 200 { chats.removeFirst(chats.count - 200) }
+
+        case "onLevels":
+            if let lv = o["levels"] as? [String: NSNumber] {
+                for (idx, var seat) in seats.enumerated() {
+                    if let sid = seat.id, let n = lv[sid] { seat.level = n.intValue } else { seat.level = 0 }
+                    seats[idx] = seat
+                }
+            }
+
+        case "onRtt":
+            latencyMs = (o["ms"] as? NSNumber)?.intValue ?? -1
+
+        case "onConnState":
+            connOK = o["ws"] as? Bool ?? false
+
+        case "onMySeat", "onSeatChangedAck":
+            break
+
+        case "onToast":
+            showMsg(o["msg"] as? String ?? "")
+
+        case "onDiagnose":
+            diagnoseText = formatDiagnose(o)
+            showDiagnose = true
+
+        default:
+            break
+        }
+    }
+
+    // MARK: - 数据解析
+    private func applyUser(_ u: [String: Any]) {
+        if let n = u["nickname"] as? String { me.nickname = n }
+        if let a = u["avatar"] as? String { me.avatar = a }
+        if let un = u["username"] as? String { me.username = un }
+        if let rc = u["roomCode"] as? String, !rc.isEmpty {
+            me.roomCode = rc
+            myRoomCode = rc
+            UserDefaults.standard.set(rc, forKey: "sy_roomcode")
+        }
+    }
+
+    private func parsePeer(_ p: [String: Any]) -> Peer {
+        Peer(id: p["id"] as? String ?? UUID().uuidString,
+             name: p["name"] as? String ?? "",
+             avatar: p["avatar"] as? String ?? "",
+             role: p["role"] as? String ?? "member",
+             userId: p["userId"] as? String ?? "",
+             mic: p["mic"] as? Bool ?? false,
+             chatBanned: p["chatBanned"] as? Bool ?? false)
+    }
+
+    private func applyMembers(_ arr: [[String: Any]]?) {
+        guard let arr = arr else { return }
+        var m: [String: Peer] = [:]
+        for x in arr {
+            let p = parsePeer(x)
+            m[p.id] = p
+            if p.id == selfId { myRole = p.role }
+        }
+        peers = m
+    }
+
+    private func applySeats(_ arr: [[String: Any]]?) {
+        guard let arr = arr else { return }
+        var newSeats = (0..<9).map { Seat(index: $0) }
+        for (i, x) in arr.enumerated() where i < 9 {
+            let sid = x["id"] as? String
+            let p = sid.flatMap { peers[$0] }
+            newSeats[i] = Seat(index: i,
+                               id: sid,
+                               name: x["name"] as? String ?? p?.name ?? "",
+                               avatar: x["avatar"] as? String ?? p?.avatar ?? "",
+                               role: x["role"] as? String ?? p?.role ?? "member",
+                               mic: x["mic"] as? Bool ?? p?.mic ?? false,
+                               level: newSeats[i].level)
+        }
+        seats = newSeats
+    }
+
+    private func formatDiagnose(_ o: [String: Any]) -> String {
+        var s = ""
+        s += "登录:\(o["joined"] as? Bool ?? false)  在麦:\(o["onSeat"] as? Bool ?? false)  开麦:\(o["micOn"] as? Bool ?? false)\n"
+        s += "音频上下文:\(o["audioCtx"] as? String ?? "-")  自电平:\((o["selfLevel"] as? NSNumber)?.intValue ?? -1)  音量:\((o["volume"] as? NSNumber)?.intValue ?? -1)\n"
+        if let relay = o["relay"] as? [String: Any] {
+            s += "中转: sending=\(relay["sending"] as? Bool ?? false) receivers=\((relay["receivers"] as? NSNumber)?.intValue ?? 0) seq=\((relay["seq"] as? NSNumber)?.intValue ?? 0)\n"
+        }
+        if let ps = o["peers"] as? [[String: Any]] {
+            s += "对端(\(ps.count)):\n"
+            for p in ps {
+                let id = (p["id"] as? String ?? "").prefix(8)
+                s += "  \(id) conn=\(p["conn"] as? String ?? "-") route=\(p["route"] as? String ?? "-") level=\((p["levels"] as? NSNumber)?.intValue ?? -1)\n"
+            }
+        }
+        return s
+    }
+
+    // MARK: - 操作
+    func login(_ u: String, _ p: String) { engine.call("login(\(Self.js(u)),\(Self.js(p)))") }
+    func register(_ u: String, _ p: String, _ n: String) { engine.call("register(\(Self.js(u)),\(Self.js(p)),\(Self.js(n)))") }
+    func logout() { engine.call("logout()") }
+    func refreshRooms() { engine.call("listRooms()") }
+    func checkAndJoin(_ room: String) { engine.call("checkRoom(\(Self.js(room)))") }
+
+    func doJoin(_ room: String) {
+        roomCode = room
+        engine.call("join(\(Self.js(room)))")
+    }
+
+    func leaveRoomToLobby() {
+        engine.call("leave()")
+        engine.deactivateAudioSession()
+        screen = .lobby
+        chats = []
+        latencyMs = -1
+    }
+
+    func takeSeat(_ i: Int) { engine.call("takeSeat(\(i))") }
+    func leaveSeat() { engine.call("leaveSeat()") }
+    func toggleMic() { micOn.toggle(); engine.call("setMic(\(micOn))") }
+    func toggleDeafen() { deafen.toggle(); engine.call("setDeafen(\(deafen))") }
+    func toggleEar() { engine.call("setEarMonitor(\(!earMonitor))") }
+    func sendChat(_ t: String) { if !t.isEmpty { engine.call("chat(\(Self.js(t)))") } }
+    func publish(_ on: Bool, _ name: String) { engine.call("publishRoom(\(on),\(Self.js(name)))") }
+    func setNotice(_ t: String) { engine.call("setNotice(\(Self.js(t)))") }
+    func updateProfile(_ n: String, _ avatar: String) { engine.call("updateProfile(\(Self.js(n)),\(Self.js(avatar)))") }
+    func uploadAvatar(_ dataUrl: String) { engine.call("uploadAvatar(\(Self.js(dataUrl)))") }
+    func uploadRoomBg(_ dataUrl: String) { engine.call("uploadRoomBg(\(Self.js(dataUrl)),\(Self.js(roomCode)))") }
+    func kick(_ id: String) { engine.call("kick(\(Self.js(id)))") }
+    func mute(_ id: String, on: Bool) { engine.call("setMute(\(Self.js(id)),\(on))") }
+    func ban(_ id: String, on: Bool) { engine.call("setBan(\(Self.js(id)),\(on))") }
+    func removeSeat(_ id: String) { engine.call("removeSeat(\(Self.js(id)))") }
+    func assignSeat(_ id: String, _ i: Int) { engine.call("assignSeat(\(Self.js(id)),\(i))") }
+    func setRole(_ id: String, role: String) { engine.call("setRole(\(Self.js(id)),\(Self.js(role)))") }
+    func diagnose() { engine.call("diagnose()") }
+
+    func showMsg(_ m: String) {
+        guard !m.isEmpty else { return }
+        toast = m
+        showToast = true
+        toastWork?.cancel()
+        toastWork = DispatchWorkItem { self.showToast = false }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2, execute: toastWork!)
+    }
+}

@@ -1,0 +1,104 @@
+name: Build IPA
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    # xcode-27 镜像默认 Xcode 27.1，带 iOS 27 SDK，可编译 iOS 26 的 Liquid Glass API。
+    runs-on: xcode-27
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 27.1
+        id: xcode
+        run: |
+          set -e
+          ls /Applications | grep -i xcode || true
+          if   [ -d "/Applications/Xcode_27.1.app" ];   then XCODE_PATH="/Applications/Xcode_27.1.app"
+          elif [ -d "/Applications/Xcode_27.1.0.app" ]; then XCODE_PATH="/Applications/Xcode_27.1.0.app"
+          else
+            echo "::warning::Xcode 27.1 not found; using image default"
+            XCODE_PATH=$(xcode-select -p)
+          fi
+          sudo xcode-select -s "$XCODE_PATH"
+          xcodebuild -version
+          swiftc --version | head -1
+
+      - name: Regenerate project (keeps pbxproj in sync with Swift files)
+        run: python3 tools/gen_project.py
+
+      - name: Confirm iOS 26 deployment target
+        run: |
+          set -e
+          grep -n "IPHONEOS_DEPLOYMENT_TARGET = 26.0;" ShengYu.xcodeproj/project.pbxproj
+          grep -n "<string>26.0</string>" ShengYu/Info.plist
+
+      - name: Build (Debug, simulator sanity check)
+        run: |
+          set -o pipefail
+          xcodebuild -project ShengYu.xcodeproj \
+            -scheme ShengYu \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            build | tee build_sim.log || true
+
+      - name: Build (Release, iphoneos)
+        run: |
+          set -o pipefail
+          xcodebuild -project ShengYu.xcodeproj \
+            -scheme ShengYu \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DD \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            build | tee build_ios.log
+
+      - name: Package unsigned IPA
+        id: pkg
+        run: |
+          set -e
+          APP="build/DD/Build/Products/Release-iphoneos/ShengYu.app"
+          test -d "$APP"
+          VER=$( /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist" )
+          NUM=$( /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist" )
+          MIN=$( /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist" )
+          echo "version=$VER build=$NUM minimum_os=$MIN"
+          test "$MIN" = "26.0"
+          NAME="ShengYu-v${VER}.ipa"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry "$NAME" Payload
+          rm -rf Payload
+          SHA=$( shasum -a 256 "$NAME" | awk '{print $1}' )
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
+          ls -la "$NAME"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShengYu-IPA
+          path: ${{ steps.pkg.outputs.name }}
+          if-no-files-found: error
+
+      - name: Release (tag builds only)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ steps.pkg.outputs.name }}
+          generate_release_notes: true

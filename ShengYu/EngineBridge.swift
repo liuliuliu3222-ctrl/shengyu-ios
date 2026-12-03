@@ -1,0 +1,157 @@
+import Foundation
+import WebKit
+import AVFoundation
+import SwiftUI
+
+/// 引擎回调事件：Swift 层用一个闭包统一接收，SwiftUI 视图按需订阅。
+/// event 对应 engine.js 里 bridge('onXxx', obj) 的 onXxx。
+final class EngineBridge: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigationDelegate {
+
+    static let shared = EngineBridge()
+
+    /// 事件回调（主线程）：(event, JSON 字符串)
+    var onEvent: ((String, String) -> Void)?
+    /// 引擎就绪后触发，用于刷新 UI 状态
+    @Published var engineReady = false
+
+    var webView: WKWebView!
+    private var pendingCalls: [String] = []
+    private let defaults = UserDefaults.standard
+
+    // MARK: - 可配置服务器 / 访问码（持久化）
+    @Published var serverUrl: String {
+        didSet { defaults.set(serverUrl, forKey: "sy_server"); reloadEngine() }
+    }
+    @Published var shareCode: String {
+        didSet { defaults.set(shareCode, forKey: "sy_code"); reloadEngine() }
+    }
+
+    private let defServer = "https://a6f70ad8f98563b54.app.workbuddy.host"
+    private let defCode = "RPJ2CPK2HK"
+
+    override init() {
+        self.serverUrl = UserDefaults.standard.string(forKey: "sy_server") ?? ""
+        self.shareCode = UserDefaults.standard.string(forKey: "sy_code") ?? ""
+        if self.serverUrl.isEmpty { self.serverUrl = defServer }
+        if self.shareCode.isEmpty { self.shareCode = defCode }
+        super.init()
+        buildWebView()
+    }
+
+    private func buildWebView() {
+        let config = WKWebViewConfiguration()
+        config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        config.allowsAirPlayForMediaPlayback = false
+        // 允许 WKWebView 内 getUserMedia（iOS 14.3+），麦克风权限由系统弹窗授权
+        config.suppressesIncrementalRendering = false
+
+        let content = WKUserContentController()
+        // 注入 NativeBridge：引擎通过 window.NativeBridge.emit(event, json) 回传
+        let bridgeJS = """
+        (function(){
+          if (!window.NativeBridge) {
+            window.NativeBridge = {
+              emit: function(event, json){
+                try { window.webkit.messageHandlers.nativeBridge.postMessage({event: event, json: json || '{}'}); }
+                catch(e){}
+              }
+            };
+          }
+        })();
+        """
+        let script = WKUserScript(source: bridgeJS, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+        content.addUserScript(script)
+        content.add(self, name: "nativeBridge")
+        config.userContentController = content
+
+        let wv = WKWebView(frame: .zero, configuration: config)
+        wv.navigationDelegate = self
+        wv.isHidden = true // 隐藏引擎，UI 全部由 SwiftUI 负责
+        wv.scrollView.isScrollEnabled = false
+        self.webView = wv
+        loadEngine()
+    }
+
+    /// 加载引擎页面（带访问码 + 破缓存时间戳）
+    func loadEngine() {
+        guard let wv = webView else { return }
+        var base = serverUrl
+        if let q = base.firstIndex(of: "?") { base = String(base[..<q]) }
+        while base.hasSuffix("/") { base.removeLast() }
+        var url = base + "/engine.html?_v=" + String(Int(Date().timeIntervalSince1970 * 1000))
+        if !shareCode.isEmpty { url += "&sharecode=" + shareCode.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? shareCode }
+        if let u = URL(string: url) {
+            wv.load(URLRequest(url: u))
+        }
+    }
+
+    func reloadEngine() {
+        engineReady = false
+        pendingCalls.removeAll()
+        loadEngine()
+    }
+
+    // MARK: - WKScriptMessageHandler：接收引擎事件
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let body = message.body as? [String: Any],
+              let event = body["event"] as? String else { return }
+        let json = body["json"] as? String ?? "{}"
+        DispatchQueue.main.async {
+            if event == "onEngineReady" {
+                self.engineReady = true
+                for c in self.pendingCalls { self.webView.evaluateJavaScript(c, completionHandler: nil) }
+                self.pendingCalls.removeAll()
+            }
+            self.onEvent?(event, json)
+        }
+    }
+
+    // MARK: - 调用引擎 API（引擎未就绪时缓存，就绪后补发）
+    func call(_ js: String) {
+        let expr = "VoiceEngine." + js
+        DispatchQueue.main.async {
+            if self.engineReady {
+                self.webView.evaluateJavaScript(expr, completionHandler: nil)
+            } else {
+                self.pendingCalls.append(expr)
+            }
+        }
+    }
+
+    /// JS 字符串转义（参数安全传递）
+    static func jsStr(_ s: String) -> String {
+        let escaped = s.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\r", with: "\\r")
+        return "\"\(escaped)\""
+    }
+
+    // MARK: - 音频会话：iOS 用 AVAudioSession 播放/采集（媒体通道，避免通话音量条）
+    func activateAudioSession() {
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP])
+            try session.setActive(true, options: .notifyOthersOnDeactivation)
+        } catch {
+            print("AVAudioSession activate failed: \(error)")
+        }
+        // 解锁 Web Audio 输出
+        call("resumeAudio()")
+    }
+
+    func deactivateAudioSession() {
+        do {
+            try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        } catch { /* ignore */ }
+    }
+
+    // MARK: - WKNavigationDelegate
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        print("engine load failed: \(error)")
+    }
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        // 页面加载完成，engine.js 会发 onEngineReady
+    }
+}
