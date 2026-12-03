@@ -2,7 +2,7 @@
 
 @implementation ObjCExceptionCatch
 
-+ (BOOL)tryBlock:(void (^)(void))block {
++ (BOOL)runSafe:(void (^)(void))block {
     @try {
         if (block) block();
         return YES;
