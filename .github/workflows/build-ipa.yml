@@ -11,8 +11,10 @@ permissions:
 
 jobs:
   build:
-    # xcode-27 镜像默认 Xcode 27.1，带 iOS 27 SDK，可编译 iOS 26 的 Liquid Glass API。
-    runs-on: xcode-27
+    # 公共仓库使用 GitHub 托管的 macos-26（arm64，标准规格，免费不限时），
+    # 自带 Xcode 27 / iOS 26 SDK，可编译 iOS 26 的 Liquid Glass API。
+    # 注意：xcode-27 属于 xlarge 大规格 runner，免费账号排队后会被取消，故弃用。
+    runs-on: macos-26
     timeout-minutes: 90
 
     steps:
