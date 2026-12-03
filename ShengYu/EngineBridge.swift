@@ -80,7 +80,10 @@ final class EngineBridge: NSObject, ObservableObject, WKScriptMessageHandler, WK
         if let q = base.firstIndex(of: "?") { base = String(base[..<q]) }
         while base.hasSuffix("/") { base.removeLast() }
         var url = base + "/engine.html?_v=" + String(Int(Date().timeIntervalSince1970 * 1000))
-        if !shareCode.isEmpty { url += "&sharecode=" + shareCode.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? shareCode }
+        if !shareCode.isEmpty {
+            let encoded = shareCode.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? shareCode
+            url += "&sharecode=" + encoded
+        }
         if let u = URL(string: url) {
             wv.load(URLRequest(url: u))
         }

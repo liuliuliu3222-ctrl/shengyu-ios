@@ -8,6 +8,7 @@ struct RootView: View {
             case .login:  LoginView()
             case .lobby:  LobbyView()
             case .room:   RoomView()
+            case .me:     MeView()
             }
         }
         .background(C.bg.ignoresSafeArea())
