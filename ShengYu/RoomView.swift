@@ -27,10 +27,14 @@ struct RoomView: View {
                 seatStage
                 audienceBar
                 chatPanel
-                // 底部栏：输入框在左、功能按钮在右，同一行。
-                // 键盘弹出时隐藏右侧按钮，输入框自然停在键盘上方，功能栏不被一起抬高。
-                bottomBar
             }
+            // 【关键】主内容忽略键盘安全区：键盘弹出时 header/麦位/聊天区都不会被整体抬高。
+            .ignoresSafeArea(.keyboard)
+        }
+        // 【关键】输入框放进底部安全区 inset：键盘弹出时系统只把这一条推到键盘正上方，
+        // 其余界面原地不动。聊天区只是高度变矮，页面整体不再上移。
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            bottomBar
         }
         .animation(.easeInOut(duration: 0.18), value: chatFocused)
         .sheet(isPresented: $state.showDiagnose) { DiagnoseSheet() }
@@ -104,14 +108,14 @@ struct RoomView: View {
         let audience = state.peers.values.filter { !onSeatIds.contains($0.id) }
         return VStack(spacing: 6) {
             Button { withAnimation(.easeInOut(duration: 0.18)) { audienceExpanded.toggle() } } label: {
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     // 左侧：麦下用户头像缩略（最多 5 个）
                     if audience.isEmpty {
                         Spacer()
                     } else {
                         HStack(spacing: -8) {
                             ForEach(audience.prefix(5), id: \.id) { p in
-                                AvatarView(url: p.avatar, size: 26, placeholder: "🐱")
+                                AvatarView(url: p.avatar, size: 20, placeholder: "🐱")
                                     .overlay(Circle().stroke(C.bg, lineWidth: 1.5))
                             }
                         }
@@ -120,50 +124,42 @@ struct RoomView: View {
                     // 右侧：人数 + "麦下"
                     VStack(alignment: .trailing, spacing: 0) {
                         Text("\(audience.count)人")
-                            .font(.system(size: 13, weight: .semibold)).foregroundColor(C.text)
+                            .font(.system(size: 11, weight: .semibold)).foregroundColor(C.text)
                         Text("麦下")
-                            .font(.system(size: 10)).foregroundColor(C.sub)
+                            .font(.system(size: 9)).foregroundColor(C.sub)
                     }
                     Image(systemName: audienceExpanded ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 11)).foregroundColor(C.sub)
+                        .font(.system(size: 9)).foregroundColor(C.sub)
                 }
-                .padding(.horizontal, 14)
-                .frame(height: 46)
+                .padding(.horizontal, 12)
+                .frame(height: 32)
                 .background(C.bgCard)
-                .cornerRadius(12)
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(C.stroke, lineWidth: 1))
+                .cornerRadius(9)
             }
             .buttonStyle(.plain)
 
-            // 展开后显示完整麦下成员列表
-            if audienceExpanded {
-                if audience.isEmpty {
-                    Text("暂时没有麦下用户")
-                        .font(.system(size: 11)).foregroundColor(C.sub.opacity(0.7))
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.vertical, 8)
-                } else {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 14) {
-                            ForEach(audience, id: \.id) { p in
-                                VStack(spacing: 5) {
-                                    AvatarView(url: p.avatar, size: 40, placeholder: "🐱")
-                                        .overlay(Circle().stroke(C.stroke, lineWidth: 1))
-                                    Text(p.name.isEmpty ? "用户" : p.name)
-                                        .font(.system(size: 10)).foregroundColor(C.text)
-                                        .lineLimit(1).frame(width: 44)
-                                }
-                                .onTapGesture { state.profilePeer = p }
+            // 展开后显示完整麦下成员列表（无成员时不显示任何占位文字）
+            if audienceExpanded && !audience.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 14) {
+                        ForEach(audience, id: \.id) { p in
+                            VStack(spacing: 5) {
+                                AvatarView(url: p.avatar, size: 40, placeholder: "🐱")
+                                    .overlay(Circle().stroke(C.stroke, lineWidth: 1))
+                                Text(p.name.isEmpty ? "用户" : p.name)
+                                    .font(.system(size: 10)).foregroundColor(C.text)
+                                    .lineLimit(1).frame(width: 44)
                             }
+                            .onTapGesture { state.profilePeer = p }
                         }
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 6)
                     }
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 6)
                 }
             }
         }
         .padding(.horizontal, 16)
-        .padding(.top, 6)
+        .padding(.top, 12)
     }
 
     private func seatCell(_ seat: Seat, size: CGFloat) -> some View {
@@ -264,13 +260,10 @@ struct RoomView: View {
                 bottomIcon(icon: "ellipsis.circle.fill", color: C.gold) { state.showSettings = true }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(C.bgCard.opacity(0.92))
-        .cornerRadius(22)
-        .overlay(RoundedRectangle(cornerRadius: 22).stroke(C.stroke, lineWidth: 1))
+        // 去掉外层那圈背景+描边，只保留输入框自身的一圈，避免"外一圈里一圈"
         .padding(.horizontal, 12)
-        .padding(.bottom, 16)
+        .padding(.top, 6)
+        .padding(.bottom, 8)
     }
 
     private func bottomIcon(icon: String, color: Color, action: @escaping () -> Void) -> some View {

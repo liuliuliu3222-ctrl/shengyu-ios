@@ -641,6 +641,22 @@ final class EngineBridge: NSObject, ObservableObject {
     }
 
     // MARK: - 房间操作
+    /// 进房前先确认麦克风授权状态。权限为 .undetermined 时 inputNode.inputFormat
+    /// 的采样率可能为 0，导致采集 tap 装不上 → 表现就是"对面听不到我说话、我麦圈不动"。
+    /// 已授权/已拒绝都直接继续进房；只有首次才弹系统授权框。
+    private func requestMicPermission(_ completion: @escaping () -> Void) {
+        switch AVAudioSession.sharedInstance().recordPermission {
+        case .granted, .denied:
+            completion()
+        case .undetermined:
+            AVAudioSession.sharedInstance().requestRecordPermission { _ in
+                DispatchQueue.main.async { completion() }
+            }
+        @unknown default:
+            completion()
+        }
+    }
+
     private func joinRoom(_ r: String) {
         manualLeave = false
         room = r
@@ -651,10 +667,12 @@ final class EngineBridge: NSObject, ObservableObject {
                 return id
             }()
         }
-        connectWS { [weak self] ok in
+        requestMicPermission { [weak self] in
             guard let self = self else { return }
-            if ok { self.doJoin() }
-            else { self.emit("onJoinError", ["error": "连接服务器失败，请检查网络或访问码"]) }
+            self.connectWS { ok in
+                if ok { self.doJoin() }
+                else { self.emit("onJoinError", ["error": "连接服务器失败，请检查网络或访问码"]) }
+            }
         }
     }
 
@@ -734,34 +752,51 @@ final class EngineBridge: NSObject, ObservableObject {
     private func stopRTT() { rttTimer?.invalidate(); rttTimer = nil }
 
     // MARK: - 兼容旧调用点（AppState 保留这些方法调用，原生引擎内部已自行管理音频会话/麦克风）
-    func activateAudioSession() { configureAudioSession() }
+    func activateAudioSession() { ensureAudioReady() }
     func deactivateAudioSession() { stopMicCapture() }
     func startAudioKeepAlive() { /* 原生引擎无需保活定时器 */ }
     func stopAudioKeepAlive() { }
 
-    // MARK: - 音频会话（只配置一次）
-    private func configureAudioSession() {
-        guard !audioSessionConfigured else { return }
+    /// 幂等：确保音频会话处于 playAndRecord + active，且音频引擎在运行。
+    /// 每次采集/播放前都会调用；重复调用安全，并且能从中断（来电/后台/路由切换）中恢复。
+    /// 关键修复：不再"只配置一次"——被中断后系统会把会话置为非 active，
+    /// 旧代码因 audioSessionConfigured==true 直接跳过，导致引擎停摆、双向无声。
+    private func ensureAudioReady() {
         guardedAudio {
             let s = AVAudioSession.sharedInstance()
-            do {
-                try s.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP])
-            } catch {
-                try? s.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+            if s.category != .playAndRecord || s.mode != .default {
+                do {
+                    try s.setCategory(.playAndRecord, mode: .default,
+                                      options: [.defaultToSpeaker, .allowBluetoothHFP])
+                } catch {
+                    try? s.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+                }
             }
             try? s.setPreferredSampleRate(sampleRate)
-            try? s.setPreferredIOBufferDuration(0.02)
+            try? s.setPreferredIOBufferDuration(0.01)
+            // 无条件重激活：中断后必须重试，setActive(true) 本身幂等
             try? s.setActive(true, options: [.notifyOthersOnDeactivation])
+            audioSessionConfigured = true
+            // 会话激活后再启动引擎；否则 start() 可能拿到未就绪硬件而失败
+            if !audioEngine.isRunning { try? audioEngine.start() }
         }
-        audioSessionConfigured = true
     }
 
+    /// 兼容旧内部调用点
+    private func configureAudioSession() { ensureAudioReady() }
+
+    /// 中断结束 / App 回到前台：完整恢复音频链路。
+    /// 旧代码只重装麦克风 tap，漏了"重启引擎 + 让所有 playerNode 重新 play"，
+    /// 这正是"麦圈在动（电平在算）但听不到声音"的根因。
     private func reactivateAudio() {
-        // 只有真正进过房、配置过会话才恢复音频。否则 App 启动时 didBecomeActive
-        // 会触发这里，在权限/会话未就绪时 setActive 抛异常导致闪退。
-        guard audioSessionConfigured && joined else { return }
+        guard joined else { return }   // 未进房绝不碰音频，避免启动时闪退
+        ensureAudioReady()
         guardedAudio {
-            try? AVAudioSession.sharedInstance().setActive(true, options: [.notifyOthersOnDeactivation])
+            if !audioEngine.isRunning { try? audioEngine.start() }
+            // 中断后 playerNode 会停止播放，逐一恢复
+            for node in playerNodes.values {
+                if !node.isPlaying { node.play() }
+            }
         }
         if micTapInstalled {
             stopMicCapture()
@@ -881,14 +916,22 @@ final class EngineBridge: NSObject, ObservableObject {
     }
 
     private func ensurePlayer(for id: String) {
-        if playerNodes[id] != nil { return }
+        // 旧代码：节点存在就直接 return。但中断后节点会停止播放，必须重新 play。
+        // 且中途抛异常被 @catch 吞掉时，playerNodes[id] 已写入却没 play → 永久无声。
+        if let node = playerNodes[id], node.isPlaying { return }
+        ensureAudioReady()
         guardedAudio {
-            let node = AVAudioPlayerNode()
-            audioEngine.attach(node)
-            audioEngine.connect(node, to: audioEngine.mainMixerNode, format: playbackFormat)
-            playerNodes[id] = node
+            let node: AVAudioPlayerNode
+            if let existing = playerNodes[id] {
+                node = existing
+            } else {
+                node = AVAudioPlayerNode()
+                audioEngine.attach(node)
+                audioEngine.connect(node, to: audioEngine.mainMixerNode, format: playbackFormat)
+                playerNodes[id] = node
+            }
             if !audioEngine.isRunning { try? audioEngine.start() }
-            node.play()
+            if !node.isPlaying { node.play() }
         }
     }
 
