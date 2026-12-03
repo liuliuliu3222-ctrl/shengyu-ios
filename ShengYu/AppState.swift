@@ -167,7 +167,7 @@ final class AppState: ObservableObject {
             if let rn = o["roomName"] as? String, !rn.isEmpty { roomName = rn }
             latencyMs = -1
             applyMembers(o["members"] as? [[String: Any]])
-            applySeats(o["seats"] as? [[String: Any]])
+            applySeats(o["seats"] as? [Any])
             screen = .room
             engine.activateAudioSession()
             engine.call("ping()")
@@ -183,7 +183,7 @@ final class AppState: ObservableObject {
 
         case "onPong":
             if let r = o["role"] as? String, !r.isEmpty { myRole = r }
-            if let ps = o["seats"] as? [[String: Any]] { applySeats(ps) }
+            if let ps = o["seats"] as? [Any] { applySeats(ps) }
 
         case "onPeerJoined":
             if let p = o["peer"] as? [String: Any] {
@@ -198,10 +198,10 @@ final class AppState: ObservableObject {
             if let rn = o["roomName"] as? String, !rn.isEmpty { roomName = rn }
             if let r = o["myRole"] as? String { myRole = r }
             applyMembers(o["members"] as? [[String: Any]])
-            applySeats(o["seats"] as? [[String: Any]])
+            applySeats(o["seats"] as? [Any])
 
         case "onSeatState":
-            if let ps = o["seats"] as? [[String: Any]] { applySeats(ps) }
+            if let ps = o["seats"] as? [Any] { applySeats(ps) }
 
         case "onMicUpdate":
             if let id = o["id"] as? String, var p = peers[id] {
@@ -306,6 +306,19 @@ final class AppState: ObservableObject {
              chatBanned: p["chatBanned"] as? Bool ?? false)
     }
 
+    /// 引擎的 onJoined.members 不包含自己（engine.js 里跳过了 selfId），
+    /// 所以在收到成员/座位后，把自己补进 peers，保证麦位能显示自己的名字和头像。
+    private func ensureSelfPeer() {
+        guard !selfId.isEmpty, peers[selfId] == nil else { return }
+        peers[selfId] = Peer(id: selfId,
+                             name: me.nickname.isEmpty ? "我" : me.nickname,
+                             avatar: me.avatar,
+                             role: myRole,
+                             userId: me.username,
+                             mic: micOn,
+                             chatBanned: false)
+    }
+
     private func applyMembers(_ arr: [[String: Any]]?) {
         guard let arr = arr else { return }
         var m: [String: Peer] = [:]
@@ -315,20 +328,31 @@ final class AppState: ObservableObject {
             if p.id == selfId { myRole = p.role }
         }
         peers = m
+        ensureSelfPeer()
     }
 
-    private func applySeats(_ arr: [[String: Any]]?) {
+    /// 服务端/引擎下发的 seats 是字符串 ID 数组（如 ["id1", null, "id2", ...]），
+    /// 不是对象数组。这里同时兼容字符串元素和对象元素，避免解析失败导致所有麦位为空。
+    private func applySeats(_ arr: [Any]?) {
         guard let arr = arr else { return }
         var newSeats = (0..<9).map { Seat(index: $0) }
-        for (i, x) in arr.enumerated() where i < 9 {
-            let sid = x["id"] as? String
-            let p = sid.flatMap { peers[$0] }
+        for (i, raw) in arr.enumerated() where i < 9 {
+            var sid: String? = nil
+            var obj: [String: Any]? = nil
+            if let s = raw as? String {
+                sid = s
+            } else if let d = raw as? [String: Any] {
+                obj = d
+                sid = d["id"] as? String
+            }
+            guard let id = sid, !id.isEmpty else { continue }  // null / 空位
+            let p = peers[id]
             newSeats[i] = Seat(index: i,
-                               id: sid,
-                               name: x["name"] as? String ?? p?.name ?? "",
-                               avatar: x["avatar"] as? String ?? p?.avatar ?? "",
-                               role: x["role"] as? String ?? p?.role ?? "member",
-                               mic: x["mic"] as? Bool ?? p?.mic ?? false,
+                               id: id,
+                               name: obj?["name"] as? String ?? p?.name ?? "",
+                               avatar: obj?["avatar"] as? String ?? p?.avatar ?? "",
+                               role: obj?["role"] as? String ?? p?.role ?? "member",
+                               mic: obj?["mic"] as? Bool ?? p?.mic ?? false,
                                level: newSeats[i].level)
         }
         seats = newSeats

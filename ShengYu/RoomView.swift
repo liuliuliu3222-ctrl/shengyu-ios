@@ -201,5 +201,7 @@ struct RoomView: View {
 }
 
 extension AppState {
-    var mySeatIndex: Int { seats.first(where: { $0.id == selfId && $0.index > 0 })?.index ?? -1 }
+    // 0 麦也是麦位：房主建房后自动坐 0 麦，必须算作"在麦上"，
+    // 否则底部按钮会错误显示为"上麦"，点了反而状态错乱。
+    var mySeatIndex: Int { seats.first(where: { $0.id == selfId })?.index ?? -1 }
 }
