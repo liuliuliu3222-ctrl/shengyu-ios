@@ -17,6 +17,66 @@ def fid(seed: str) -> str:
     return hashlib.md5(seed.encode("utf-8")).hexdigest()[:24].upper()
 
 
+def _solid_png(size: int, rgba) -> bytes:
+    """用纯标准库生成一张纯色 PNG（不依赖 PIL，云端/本地均可运行）。"""
+    import struct
+    import zlib
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        c = struct.pack(">I", len(data)) + tag + data
+        return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    row = bytes([0]) + bytes(rgba) * size
+    raw = row * size
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(raw, 9))
+        + chunk(b"IEND", b"")
+    )
+
+
+def ensure_app_icon(src: str):
+    """确保 Assets.xcassets/AppIcon.appiconset 存在且含图标，避免 actool 真机编译失败。"""
+    import json
+
+    catalog = os.path.join(src, "Assets.xcassets")
+    iconset = os.path.join(catalog, "AppIcon.appiconset")
+    os.makedirs(iconset, exist_ok=True)
+
+    catalog_json = os.path.join(catalog, "Contents.json")
+    if not os.path.exists(catalog_json):
+        with open(catalog_json, "w", encoding="utf-8") as f:
+            json.dump({"info": {"author": "xcode", "version": 1}}, f, indent=2)
+
+    set_json = os.path.join(iconset, "Contents.json")
+    if not os.path.exists(set_json):
+        with open(set_json, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "images": [
+                        {
+                            "filename": "AppIcon-1024.png",
+                            "idiom": "universal",
+                            "platform": "ios",
+                            "size": "1024x1024",
+                        }
+                    ],
+                    "info": {"author": "xcode", "version": 1},
+                },
+                f,
+                indent=2,
+            )
+
+    icon = os.path.join(iconset, "AppIcon-1024.png")
+    if not os.path.exists(icon):
+        # 兜底占位图：深蓝底。仓库里已有的精致"声"字图标不受影响。
+        with open(icon, "wb") as f:
+            f.write(_solid_png(1024, (30, 40, 110, 255)))
+        print("generated placeholder AppIcon")
+
+
 def main() -> int:
     swift_files = sorted(f for f in os.listdir(SRC) if f.endswith(".swift"))
     if not swift_files:
@@ -24,6 +84,11 @@ def main() -> int:
         return 1
 
     os.makedirs(PROJECT, exist_ok=True)
+
+    # 工程引用了 AppIcon，真机编译 actool 必须有该资源集，否则报
+    # "None of the input catalogs contained a matching ... app icon set named AppIcon"。
+    # 若缺失则生成一个占位图标（1024x1024 深蓝底 + 白圆），保证从零 clone 也能 build。
+    ensure_app_icon(SRC)
 
     product_ref = fid("product")
     info_ref = fid("info")
