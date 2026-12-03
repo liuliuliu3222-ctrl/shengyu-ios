@@ -37,6 +37,8 @@ struct RoomView: View {
         .sheet(isPresented: $state.showDiagnose) { DiagnoseSheet() }
         .sheet(item: $state.profilePeer) { p in ProfileSheet(peer: p) }
         .sheet(isPresented: $showNoticeEdit) { NoticeEditSheet() }
+        // 【修复】房间页此前漏接设置面板，导致点"更多"没有任何反应。
+        .sheet(isPresented: $state.showSettings) { SettingsView() }
     }
 
     // MARK: - 顶部
@@ -172,12 +174,16 @@ struct RoomView: View {
                 .overlay(RoundedRectangle(cornerRadius: 18).stroke(C.stroke, lineWidth: 1))
                 .focused($chatFocused)
                 .onSubmit { sendChat() }
-            Button { sendChat() } label: {
-                Image(systemName: "paperplane.fill")
-                    .font(.system(size: 15)).foregroundColor(chatText.isEmpty ? C.sub : C.green)
+            // 发送按钮只在输入框聚焦（键盘弹出）时显示，平时隐藏。
+            if chatFocused {
+                Button { sendChat() } label: {
+                    Image(systemName: "paperplane.fill")
+                        .font(.system(size: 15)).foregroundColor(chatText.isEmpty ? C.sub : C.green)
+                }
+                .frame(width: 34, height: 34)
+                .disabled(chatText.isEmpty)
+                .transition(.opacity.combined(with: .scale))
             }
-            .frame(width: 34, height: 34)
-            .disabled(chatText.isEmpty)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 6)
