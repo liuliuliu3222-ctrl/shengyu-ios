@@ -4,6 +4,8 @@ struct RoomView: View {
     @EnvironmentObject var state: AppState
     @State private var showNoticeEdit = false
     @State private var chatText = ""
+    // 输入框焦点：键盘弹出时用它隐藏底部功能栏，避免整栏被键盘一起抬高。
+    @FocusState private var chatFocused: Bool
 
     var body: some View {
         ZStack {
@@ -24,9 +26,14 @@ struct RoomView: View {
                 seatStage
                 chatPanel
                 chatInput
-                bottomDock
+                // 键盘弹出时直接移除功能栏：输入框成为最后一个元素，会自然停在
+                // 键盘上方；功能栏不再跟着一起被抬高，键盘收起后自动恢复。
+                if !chatFocused {
+                    bottomDock
+                }
             }
         }
+        .animation(.easeInOut(duration: 0.18), value: chatFocused)
         .sheet(isPresented: $state.showDiagnose) { DiagnoseSheet() }
         .sheet(item: $state.profilePeer) { p in ProfileSheet(peer: p) }
         .sheet(isPresented: $showNoticeEdit) { NoticeEditSheet() }
@@ -163,6 +170,7 @@ struct RoomView: View {
                 .background(C.bgCard)
                 .cornerRadius(18)
                 .overlay(RoundedRectangle(cornerRadius: 18).stroke(C.stroke, lineWidth: 1))
+                .focused($chatFocused)
                 .onSubmit { sendChat() }
             Button { sendChat() } label: {
                 Image(systemName: "paperplane.fill")
@@ -180,6 +188,7 @@ struct RoomView: View {
         guard !t.isEmpty else { return }
         state.sendChat(t)
         chatText = ""
+        chatFocused = false   // 发送后收起键盘，功能栏随即恢复
     }
 
     // MARK: - 底部 Dock（液态玻璃）

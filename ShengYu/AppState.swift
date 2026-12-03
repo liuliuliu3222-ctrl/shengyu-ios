@@ -235,9 +235,22 @@ final class AppState: ObservableObject {
             if let ps = o["seats"] as? [Any] { applySeats(ps) }
 
         case "onMicUpdate":
-            if let id = o["id"] as? String, var p = peers[id] {
-                p.mic = o["on"] as? Bool ?? false
-                peers[id] = p
+            if let id = o["id"] as? String {
+                let on = o["on"] as? Bool ?? false
+                // 同步 peers（资料卡/成员列表用）
+                if var p = peers[id] {
+                    p.mic = on
+                    peers[id] = p
+                }
+                // 【关键】同步麦位状态：麦位图标读的是 seat.mic，
+                // 不同步会导致"别人明明开着麦，iOS 麦位仍显示闭麦图标"。
+                if let idx = seats.firstIndex(where: { $0.id == id }) {
+                    seats[idx].mic = on
+                }
+                // 房主/管理员对本人执行禁麦/开麦时，同步权威状态到本地
+                if id == selfId {
+                    micOn = on
+                }
             }
 
         case "onPublish":
@@ -305,8 +318,16 @@ final class AppState: ObservableObject {
 
         case "onLevels":
             if let lv = o["levels"] as? [String: NSNumber] {
+                // 引擎上报的自己的电平 key 是 "self"，不是 selfId；
+                // 用 selfId 查永远查不到 → 自己说话麦圈不动。这里单独取 "self"。
+                let selfLevel = (lv["self"] as? NSNumber)?.intValue ?? 0
                 for (idx, var seat) in seats.enumerated() {
-                    if let sid = seat.id, let n = lv[sid] { seat.level = n.intValue } else { seat.level = 0 }
+                    if let sid = seat.id {
+                        let val = (sid == selfId) ? selfLevel : (lv[sid]?.intValue ?? 0)
+                        seat.level = val
+                    } else {
+                        seat.level = 0
+                    }
                     seats[idx] = seat
                 }
             }

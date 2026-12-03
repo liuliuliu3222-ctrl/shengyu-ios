@@ -34,6 +34,19 @@ final class EngineBridge: NSObject, ObservableObject, WKScriptMessageHandler, WK
     override init() {
         super.init()
         buildWebView()
+        // 来电/切后台/其他 App 抢占音频后，会话被中断；恢复时重新激活，
+        // 否则回到房间后会出现"双方都听不见"。
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(), queue: .main
+        ) { [weak self] note in
+            guard let self = self,
+                  let info = note.userInfo,
+                  let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: raw),
+                  type == .ended else { return }
+            self.activateAudioSession()
+        }
     }
 
     private func buildWebView() {
@@ -132,12 +145,25 @@ final class EngineBridge: NSObject, ObservableObject, WKScriptMessageHandler, WK
 
     // MARK: - 音频会话：iOS 用 AVAudioSession 播放/采集（媒体通道，避免通话音量条）
     func activateAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        // 【关键修复】.allowBluetooth 与 .allowBluetoothA2DP 是互斥选项，
+        // 同时传入会让 setCategory 直接抛异常，导致同一 do 块里的 setActive 被跳过，
+        // 音频会话从未激活 → WKWebView 采集轨静音、播放无声 → 双方互相听不见。
+        // 只保留 .defaultToSpeaker + .allowBluetooth（HFP 蓝牙语音）。
         do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP])
-            try session.setActive(true, options: .notifyOthersOnDeactivation)
+            try session.setCategory(.playAndRecord, mode: .default,
+                                    options: [.defaultToSpeaker, .allowBluetooth])
         } catch {
-            print("AVAudioSession activate failed: \(error)")
+            // 极端机型兜底：退回最小集合，务必把类别设上
+            try? session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+        }
+        // 采样率与 relay(48k) 对齐，减少重采样带来的损伤；失败不影响主链路
+        try? session.setPreferredSampleRate(48000)
+        // setActive 单独 try，确保即使 setCategory 兜底路径也能激活
+        do {
+            try session.setActive(true, options: [.notifyOthersOnDeactivation])
+        } catch {
+            print("AVAudioSession setActive failed: \(error)")
         }
         // 解锁 Web Audio 输出
         call("resumeAudio()")
