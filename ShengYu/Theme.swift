@@ -26,6 +26,23 @@ extension Color {
     }
 }
 
+/// 把服务端返回的图片地址补全为可直接加载的绝对 URL。
+/// 服务端头像/背景是相对路径（如 /avatars/xxx?v=123），直接交给 AsyncImage
+/// 会因缺少域名而加载失败，一直显示默认动物头像。这里统一拼上当前服务器地址。
+func absoluteMediaURL(_ raw: String) -> URL? {
+    let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !s.isEmpty else { return nil }
+    if s.hasPrefix("http://") || s.hasPrefix("https://") {
+        return URL(string: s)
+    }
+    // 相对路径：用当前引擎服务器域名补全
+    var base = EngineBridge.shared.serverUrl
+    if let q = base.firstIndex(of: "?") { base = String(base[..<q]) }
+    while base.hasSuffix("/") { base.removeLast() }
+    let path = s.hasPrefix("/") ? s : ("/" + s)
+    return URL(string: base + path)
+}
+
 /// 头像（网络或本地默认）
 struct AvatarView: View {
     let url: String
@@ -33,7 +50,7 @@ struct AvatarView: View {
     var placeholder: String = "🐱"
     var body: some View {
         Group {
-            if let u = URL(string: url), !url.isEmpty {
+            if let u = absoluteMediaURL(url) {
                 AsyncImage(url: u) { phase in
                     switch phase {
                     case .success(let img): img.resizable().scaledToFill()

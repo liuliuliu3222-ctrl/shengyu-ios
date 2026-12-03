@@ -201,6 +201,7 @@ final class AppState: ObservableObject {
             applySeats(o["seats"] as? [Any])
             screen = .room
             engine.activateAudioSession()
+            engine.startAudioKeepAlive()
             engine.call("ping()")
             engine.call("getNotice(\(Self.js(roomCode)))")
             engine.call("getRoomBg(\(Self.js(roomCode)))")

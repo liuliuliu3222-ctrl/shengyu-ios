@@ -9,8 +9,8 @@ struct RoomView: View {
 
     var body: some View {
         ZStack {
-            // 房间背景（可上传）
-            if let u = URL(string: state.roomBgURL), !state.roomBgURL.isEmpty {
+            // 房间背景（可上传）——用 absoluteMediaURL 补全相对路径
+            if let u = absoluteMediaURL(state.roomBgURL) {
                 AsyncImage(url: u) { img in
                     if case .success(let image) = img { image.resizable().scaledToFill().ignoresSafeArea() }
                     else { C.bg.ignoresSafeArea() }

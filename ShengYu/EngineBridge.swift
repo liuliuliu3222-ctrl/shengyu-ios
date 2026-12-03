@@ -198,9 +198,33 @@ final class EngineBridge: NSObject, ObservableObject, WKScriptMessageHandler, WK
     }
 
     func deactivateAudioSession() {
+        stopAudioKeepAlive()
         do {
             try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         } catch { /* ignore */ }
+    }
+
+    // MARK: - 音频会话保活
+    // iOS 上 AVAudioSession 可能因路由变化、静音开关、系统中断等进入 interrupted，
+    // AudioContext 随之停摆（诊断里"音频上下文:interrupted"）。在房间内定期确认
+    // 会话处于激活态并解锁 Web Audio，确保收发链路持续运行。
+    private var audioKeepAlive: Timer?
+    func startAudioKeepAlive() {
+        stopAudioKeepAlive()
+        audioKeepAlive = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            let s = AVAudioSession.sharedInstance()
+            if !s.isActive {
+                self.activateAudioSession()
+            } else {
+                // 会话活着也周期解锁，避免 AudioContext 停在 interrupted/suspended
+                self.call("resumeAudio()")
+            }
+        }
+    }
+    func stopAudioKeepAlive() {
+        audioKeepAlive?.invalidate()
+        audioKeepAlive = nil
     }
 
     // MARK: - WKUIDelegate：麦克风权限只弹一次系统授权，之后自动同意网页请求
