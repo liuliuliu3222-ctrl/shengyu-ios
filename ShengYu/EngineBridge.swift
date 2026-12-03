@@ -47,6 +47,13 @@ final class EngineBridge: NSObject, ObservableObject, WKScriptMessageHandler, WK
                   type == .ended else { return }
             self.activateAudioSession()
         }
+        // 回到前台（解锁/切后台回来）时重新激活音频会话并解锁 Web Audio。
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.activateAudioSession()
+        }
     }
 
     private func buildWebView() {
@@ -69,6 +76,19 @@ final class EngineBridge: NSObject, ObservableObject, WKScriptMessageHandler, WK
               }
             };
           }
+          // iOS：任何真实页面手势都尝试解锁 AudioContext，保证 ScriptProcessor 回调运行。
+          var unlocked = false;
+          function unlock(){
+            try {
+              var AC = window.AudioContext || window.webkitAudioContext;
+              if (window.VoiceEngine && typeof VoiceEngine.resumeAudio === 'function') {
+                VoiceEngine.resumeAudio();
+              }
+              unlocked = true;
+            } catch(e) {}
+          }
+          document.addEventListener('touchend', unlock, true);
+          document.addEventListener('click', unlock, true);
         })();
         """
         let script = WKUserScript(source: bridgeJS, injectionTime: .atDocumentStart, forMainFrameOnly: false)
@@ -79,8 +99,16 @@ final class EngineBridge: NSObject, ObservableObject, WKScriptMessageHandler, WK
         let wv = WKWebView(frame: .zero, configuration: config)
         wv.navigationDelegate = self
         wv.uiDelegate = self
-        wv.isHidden = true // 隐藏引擎，UI 全部由 SwiftUI 负责
+        // 【根治 iOS 无声】不能 isHidden=true，也不能 1x1+近乎透明。
+        // iOS WebKit 判定页面"不可见/后台"后会冻结 AudioContext，ScriptProcessorNode
+        // 的采集与播放回调全部停摆 → 双方互相听不到、电平恒 0（麦圈不动）。
+        // 改为：WebView 铺满屏幕、背景透明、置于 UI 最底层被遮住、禁用点击，
+        // 始终保持"可见活跃"，AudioContext 才不会被冻结。
+        wv.isHidden = false
+        wv.isOpaque = false
+        wv.backgroundColor = .clear
         wv.scrollView.isScrollEnabled = false
+        wv.scrollView.backgroundColor = .clear
         self.webView = wv
         loadEngine()
     }

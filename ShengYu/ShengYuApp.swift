@@ -14,17 +14,19 @@ struct ShengYuApp: App {
     var body: some Scene {
         WindowGroup {
             ZStack {
+                // 【根治 iOS 无声】引擎 WebView 铺满屏幕、放在最底层。
+                // 关键：必须让 WebKit 认为页面"可见"，否则 AudioContext 被冻结，
+                // ScriptProcessorNode 收发回调停摆 → 双向无声、麦圈不动。
+                // 它背景透明、被上面不透明的业务 UI 完全遮住，用户看不见；
+                // allowsHitTesting(false) 保证它不拦截任何触摸。
+                EngineHostView()
+                    .environmentObject(engine)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+
                 RootView()
                     .environmentObject(state)
                     .environmentObject(engine)
-
-                // 引擎 WebView 隐藏挂载（保留在视图树，避免被释放）
-                // 必须禁用点击测试，否则它仍可能拦截 SwiftUI 界面的触摸事件。
-                EngineHostView()
-                    .environmentObject(engine)
-                    .frame(width: 1, height: 1)
-                    .opacity(0.001)
-                    .allowsHitTesting(false)
 
                 // 全局 Toast
                 if state.showToast {
