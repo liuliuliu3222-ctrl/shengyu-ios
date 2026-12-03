@@ -76,17 +76,52 @@ final class EngineBridge: NSObject, ObservableObject, WKScriptMessageHandler, WK
               }
             };
           }
-          // iOS：任何真实页面手势都尝试解锁 AudioContext，保证 ScriptProcessor 回调运行。
-          var unlocked = false;
-          function unlock(){
-            try {
-              var AC = window.AudioContext || window.webkitAudioContext;
-              if (window.VoiceEngine && typeof VoiceEngine.resumeAudio === 'function') {
-                VoiceEngine.resumeAudio();
+          // ===== 根治 iOS AudioContext: interrupted =====
+          // iOS WebKit 在音频会话被重配/系统中断时，把 AudioContext 置为 interrupted，
+          // 此时所有 ScriptProcessor 回调冻结（采集/播放全停），且直接 resume() 无效；
+          // 系统恢复时它会先转 suspended，我们在 statechange 里立刻 resume 把回调拉起来。
+          window.__syCtxs = [];
+          (function hookAC(){
+            var AC = window.AudioContext || window.webkitAudioContext;
+            if (!AC || AC.__syHooked) return;
+            function Hooked(opts){
+              var ctx = new AC(opts);
+              try {
+                window.__syCtxs.push(ctx);
+                ctx.addEventListener('statechange', function(){
+                  var st = ctx.state;
+                  if (st === 'suspended' || st === 'interrupted') {
+                    try { ctx.resume(); } catch(e){}
+                    setTimeout(function(){ try { if (ctx.state !== 'running') ctx.resume(); } catch(e){} }, 150);
+                  }
+                });
+              } catch(e){}
+              return ctx;
+            }
+            Hooked.prototype = AC.prototype;
+            try { Object.defineProperty(Hooked, '__syHooked', {value: true}); } catch(e){}
+            try { window.AudioContext = Hooked; } catch(e){}
+            try { window.webkitAudioContext = Hooked; } catch(e){}
+          })();
+          // 原生层调用：强制把所有非 running 的 AudioContext 拉回运行（含 interrupted 恢复）
+          window.__forceResumeAudio = function(){
+            var ctxs = window.__syCtxs || [];
+            var n = 0;
+            function tick(){
+              n++;
+              var pending = false;
+              for (var i=0;i<ctxs.length;i++){
+                var c = ctxs[i];
+                if (c.state !== 'running') { pending = true; try { c.resume(); } catch(e){} }
               }
-              unlocked = true;
-            } catch(e) {}
-          }
+              if (pending && n < 10) setTimeout(tick, 150);
+            }
+            tick();
+            if (window.VoiceEngine && typeof VoiceEngine.resumeAudio === 'function') {
+              try { VoiceEngine.resumeAudio(); } catch(e){}
+            }
+          };
+          function unlock(){ if (window.__forceResumeAudio) window.__forceResumeAudio(); }
           document.addEventListener('touchend', unlock, true);
           document.addEventListener('click', unlock, true);
         })();
@@ -172,29 +207,37 @@ final class EngineBridge: NSObject, ObservableObject, WKScriptMessageHandler, WK
     }
 
     // MARK: - 音频会话：iOS 用 AVAudioSession 播放/采集（媒体通道，避免通话音量条）
+    // 会话类别/采样率只在首次配置。反复 setCategory/setPreferredSampleRate 会触发
+    // 音频路由重建，把 WebKit 的 AudioContext 打成 interrupted（诊断里就是这状态），
+    // 一旦 interrupted，采集/播放的 ScriptProcessor 回调全部停摆 → 双方互相听不到。
+    private var audioSessionConfigured = false
     func activateAudioSession() {
         let session = AVAudioSession.sharedInstance()
-        // 【关键修复】.allowBluetooth 与 .allowBluetoothA2DP 是互斥选项，
-        // 同时传入会让 setCategory 直接抛异常，导致同一 do 块里的 setActive 被跳过，
-        // 音频会话从未激活 → WKWebView 采集轨静音、播放无声 → 双方互相听不见。
-        // 只保留 .defaultToSpeaker + .allowBluetooth（HFP 蓝牙语音）。
-        do {
-            try session.setCategory(.playAndRecord, mode: .default,
-                                    options: [.defaultToSpeaker, .allowBluetooth])
-        } catch {
-            // 极端机型兜底：退回最小集合，务必把类别设上
-            try? session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+        if !audioSessionConfigured {
+            // .allowBluetooth 与 .allowBluetoothA2DP 互斥，只保留 HFP 蓝牙语音。
+            do {
+                try session.setCategory(.playAndRecord, mode: .default,
+                                        options: [.defaultToSpeaker, .allowBluetooth])
+            } catch {
+                try? session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+            }
+            // 采样率与 relay(48k) 对齐，仅首次设置
+            try? session.setPreferredSampleRate(48000)
+            audioSessionConfigured = true
         }
-        // 采样率与 relay(48k) 对齐，减少重采样带来的损伤；失败不影响主链路
-        try? session.setPreferredSampleRate(48000)
-        // setActive 单独 try，确保即使 setCategory 兜底路径也能激活
+        // setActive 幂等，可安全重复调用
         do {
             try session.setActive(true, options: [.notifyOthersOnDeactivation])
         } catch {
             print("AVAudioSession setActive failed: \(error)")
         }
-        // 解锁 Web Audio 输出
-        call("resumeAudio()")
+        // 强制恢复所有 AudioContext（含 interrupted → suspended → running）
+        forceResumeAudio()
+    }
+
+    /// 只做轻量 JS 解锁，绝不重配 AVAudioSession
+    private func forceResumeAudio() {
+        webView?.evaluateJavaScript("window.__forceResumeAudio && window.__forceResumeAudio()", completionHandler: nil)
     }
 
     func deactivateAudioSession() {
@@ -205,16 +248,15 @@ final class EngineBridge: NSObject, ObservableObject, WKScriptMessageHandler, WK
     }
 
     // MARK: - 音频会话保活
-    // iOS 上 AVAudioSession 可能因路由变化、静音开关、系统中断等进入 interrupted，
-    // AudioContext 随之停摆（诊断里"音频上下文:interrupted"）。在房间内定期确认
-    // 会话处于激活态并解锁 Web Audio，确保收发链路持续运行。
+    // 注意：这里只做轻量 JS 解锁，绝不能调用 activateAudioSession/setCategory。
+    // 反复重配音频会话会把 AudioContext 打成 interrupted（诊断里就是这状态），
+    // 那正是"双方互相听不到"的根因。会话激活交给进房/权限/中断恢复的幂等调用。
     private var audioKeepAlive: Timer?
     func startAudioKeepAlive() {
         stopAudioKeepAlive()
         audioKeepAlive = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             guard let self = self else { return }
-            // 定期重激活（幂等）并解锁 Web Audio，避免 AudioContext 停在 interrupted/suspended。
-            self.activateAudioSession()
+            self.forceResumeAudio()
         }
     }
     func stopAudioKeepAlive() {
