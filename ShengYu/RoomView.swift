@@ -142,13 +142,13 @@ struct RoomView: View {
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 14)
         .frame(height: 46)
-        .frame(maxWidth: 220)
+        .frame(maxWidth: 320)          // 宽度加大：不再缩得过小
         .background(C.bgCard)
         .cornerRadius(12)
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(C.stroke, lineWidth: 1))
-        .padding(.top, 6)
+        .padding(.top, 22)             // 麦下栏整体下移
         .sheet(isPresented: $state.showAudienceList) { AudienceListSheet() }
     }
 
@@ -212,6 +212,7 @@ struct RoomView: View {
             }
         }
         .padding(.horizontal, 16)
+        .padding(.top, 6)              // 公屏随麦下栏一起略微下移
     }
 
     // MARK: - 底部栏：输入框在左，功能按钮（关麦/扬声器/更多）在右，同一行

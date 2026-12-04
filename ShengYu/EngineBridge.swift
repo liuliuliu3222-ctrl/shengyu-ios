@@ -57,11 +57,14 @@ final class EngineBridge: NSObject, ObservableObject {
     private var converter: AVAudioConverter?
     private var micTapInstalled = false
     private var audioSessionConfigured = false
+    private var outputConnected = false
     private var meterTimer: Timer?
     private var rttTimer: Timer?
     private var rttSentAt: TimeInterval = 0
     private var selfLevel: Int = 0
     private var peerLevels: [String: Int] = [:]
+    private var sentNonZero: Int = 0      // 最近一帧发送中非零样本数（诊断用）
+    private var sentFrames: Int = 0       // 已发送帧数（诊断用）
     private let levelLock = NSLock()
 
     private class RelayRecv {
@@ -829,15 +832,18 @@ final class EngineBridge: NSObject, ObservableObject {
         if micTapInstalled { return }
         guardedAudio {
             let input = audioEngine.inputNode
-            // 【关键】让 AVAudioEngine 直接以协议格式(48k 单声道)输出 tap 数据，
-            // 硬件→48k 的重采样由引擎自动完成。绝不再手写 AVAudioConverter——
-            // 它的输入闭包在部分 iOS 版本会返回空帧，导致自电平为 0、发出全是静音。
-            let target = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
-            inputFormat = target
+            let hw = input.inputFormat(forBus: 0)
+            // 权限未定/被拒时硬件格式可能是 0 采样率，直接装 tap 会抛异常。
+            guard hw.sampleRate > 0, hw.channelCount > 0 else { return }
+            // 【决定性修复】必须用硬件原生格式 hw 装 tap。
+            // iOS 26 上 installTap(format: 48k mono) 会让引擎做「硬件→单声道」转换，
+            // 该转换在部分机型/系统版本直接输出静音——这就是自电平恒为 0 的根因。
+            // 改为硬件原生格式采集（保证采到真实声音），再用 onCaptured 里的手写
+            // 线性插值重采样到协议 48k（不依赖 AVAudioConverter，避免它偶发产空帧）。
+            inputFormat = hw
             converter = nil
-            // 装 tap 前先停引擎：运行中的引擎装 tap 常拿不到麦克风数据。
             if audioEngine.isRunning { audioEngine.stop() }
-            input.installTap(onBus: 0, bufferSize: 1024, format: target) { [weak self] buf, _ in
+            input.installTap(onBus: 0, bufferSize: 1024, format: hw) { [weak self] buf, _ in
                 self?.onCaptured(buffer: buf)
             }
             micTapInstalled = true
@@ -853,10 +859,35 @@ final class EngineBridge: NSObject, ObservableObject {
         levelLock.lock(); selfLevel = 0; levelLock.unlock()
     }
 
+    /// 把硬件原生采样率的单声道 float 序列线性插值重采样到协议 48k。
+    /// 与 engine.js 的 floatToPcm16 重采样分支算法完全一致（时长守恒、无电音）。
+    private func resampleTo48k(_ input: [Float], from srcRate: Double) -> [Float] {
+        if input.isEmpty { return [] }
+        if abs(srcRate - sampleRate) < 1 { return input }   // 硬件本就是 48k：零转换
+        let ratio = srcRate / sampleRate
+        let outLen = max(1, Int(round(Double(input.count) / ratio)))
+        var out = [Float](repeating: 0, count: outLen)
+        for i in 0..<outLen {
+            let pos = Double(i) * ratio
+            let i0 = Int(pos)
+            let frac = Float(pos - Double(i0))
+            let a = i0 < input.count ? input[i0] : 0
+            let b = i0 + 1 < input.count ? input[i0 + 1] : 0
+            out[i] = a * (1 - frac) + b * frac
+        }
+        return out
+    }
+
     private func onCaptured(buffer: AVAudioPCMBuffer) {
-        // tap 已按 48k 单声道输出，直接取 floatChannelData，零转换。
+        // tap 现在是硬件原生格式（可能 48k/44.1k，可能单/双声道）。
+        // 取第 0 声道（iOS 内置麦克风第 0 声道即主麦），再手动重采样到 48k。
         guard let ch = buffer.floatChannelData else { return }
-        let pcm = Array(UnsafeBufferPointer(start: ch[0], count: Int(buffer.frameLength)))
+        let frames = Int(buffer.frameLength)
+        guard frames > 0 else { return }
+        let raw = Array(UnsafeBufferPointer(start: ch[0], count: frames))
+        guard !raw.isEmpty else { return }
+        let srcRate = inputFormat?.sampleRate ?? sampleRate
+        let pcm = resampleTo48k(raw, from: srcRate)
         guard !pcm.isEmpty else { return }
 
         var sum: Float = 0
@@ -874,6 +905,10 @@ final class EngineBridge: NSObject, ObservableObject {
             let v = max(-1, min(1, pcm[i]))
             ints[i] = v < 0 ? Int16(v * 32768) : Int16(v * 32767)
         }
+        levelLock.lock()
+        sentNonZero = ints.filter { $0 != 0 }.count
+        sentFrames += 1
+        levelLock.unlock()
         let bytes = ints.withUnsafeBytes { Data($0) }
         relaySeq = (relaySeq + 1) & 0xffff
         sendWS(["type": "audio", "seq": relaySeq, "data": bytes.base64EncodedString()])
@@ -910,6 +945,9 @@ final class EngineBridge: NSObject, ObservableObject {
     private func ensurePlayer(for id: String) {
         // 节点存在且正在播放就直接返回；中断后 isPlaying 会变 false，需重新 play。
         if let node = playerNodes[id], node.isPlaying { return }
+        // 【播放加固】先确保音频会话处于 active：来电/后台/路由切换会把会话置为非 active，
+        // 旧代码直接 node.play() 但会话已停 → 电平在算（麦圈动）却完全没有声音。
+        ensureAudioReady()
         guardedAudio {
             let node: AVAudioPlayerNode
             if let existing = playerNodes[id] {
@@ -919,6 +957,11 @@ final class EngineBridge: NSObject, ObservableObject {
                 audioEngine.attach(node)
                 audioEngine.connect(node, to: audioEngine.mainMixerNode, format: playbackFormat)
                 playerNodes[id] = node
+            }
+            // 显式确保 mainMixer → 输出已连接（只连一次，避免重复连接抛异常）
+            if !outputConnected {
+                try? audioEngine.connect(audioEngine.mainMixerNode, to: audioEngine.outputNode, format: nil)
+                outputConnected = true
             }
             if !audioEngine.isRunning { try? audioEngine.start() }
             if !node.isPlaying { node.play() }
@@ -990,13 +1033,16 @@ final class EngineBridge: NSObject, ObservableObject {
                 "levels": peerLevels[id] ?? 0, "name": p["name"] ?? "",
             ])
         }
-        let inRate = audioEngine.inputNode.inputFormat(forBus: 0).sampleRate
+        let hwFmt = audioEngine.inputNode.inputFormat(forBus: 0)
+        let inRate = hwFmt.sampleRate
+        levelLock.lock(); let nz = sentNonZero; let nf = sentFrames; levelLock.unlock()
         emit("onDiagnose", [
             "joined": joined, "selfId": selfId, "onSeat": onSeat, "micOn": micOn,
             "forceMuted": forceMuted, "deafen": deafen, "volume": volume,
             "selfLevel": sl, "audioCtx": "native-running", "peers": peerArr,
             "relay": ["mode": true, "sending": micTapInstalled, "receivers": receivers, "seq": relaySeq,
-                      "engine": audioEngine.isRunning, "inRate": inRate],
+                      "engine": audioEngine.isRunning, "inRate": inRate,
+                      "inChannels": hwFmt.channelCount, "sentNonZero": nz, "sentFrames": nf],
         ])
     }
 
