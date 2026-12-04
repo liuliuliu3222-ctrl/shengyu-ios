@@ -51,7 +51,12 @@ final class EngineBridge: NSObject, ObservableObject {
     private let httpSession = URLSession(configuration: .default)
 
     // MARK: - 音频
-    private let audioEngine = AVAudioEngine()
+    // 【决定性重构】采集与播放彻底分离为两个独立的 AVAudioEngine。
+    // 旧架构共用引擎：上麦时 startMicCapture 里 audioEngine.stop() 会掐断正在播放的
+    // 对方音频（playerNode 停播、缓冲丢失），这就是"自己麦动却听不到对方"的根因。
+    // 分离后：采集引擎随上下麦启停（满足"下麦不调用麦克风"），播放引擎常驻，永不互相打断。
+    private let captureEngine = AVAudioEngine()   // 只做麦克风采集
+    private let playEngine = AVAudioEngine()       // 只做远端音频播放
     private var playerNodes: [String: AVAudioPlayerNode] = [:]
     private var inputFormat: AVAudioFormat?
     private var converter: AVAudioConverter?
@@ -790,7 +795,7 @@ final class EngineBridge: NSObject, ObservableObject {
     /// 否则运行中的引擎不会把麦克风数据送给新建的 tap（iOS 上非常常见的静音坑）。
     private func startEngineSafely() {
         guardedAudio {
-            if !audioEngine.isRunning { try? audioEngine.start() }
+            if !playEngine.isRunning { try? playEngine.start() }
         }
     }
 
@@ -804,14 +809,16 @@ final class EngineBridge: NSObject, ObservableObject {
         guard joined else { return }   // 未进房绝不碰音频，避免启动时闪退
         ensureAudioReady()
         guardedAudio {
-            if !audioEngine.isRunning { try? audioEngine.start() }
+            if !playEngine.isRunning { try? playEngine.start() }
             // 中断后 playerNode 会停止播放，逐一恢复
             for node in playerNodes.values {
                 if !node.isPlaying { node.play() }
             }
         }
         if micTapInstalled {
-            stopMicCapture()
+            // 采集引擎中断后需要重装 tap（采集引擎独立，重装不影响播放引擎）
+            guardedAudio { captureEngine.inputNode.removeTap(onBus: 0) }
+            micTapInstalled = false
             applyMicCapture()
         }
     }
@@ -819,7 +826,7 @@ final class EngineBridge: NSObject, ObservableObject {
     private let playbackFormat = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1)!
 
     private func setupAudioGraph() {
-        if !audioEngine.isRunning { try? audioEngine.start() }
+        guardedAudio { if !playEngine.isRunning { try? playEngine.start() } }
     }
 
     // MARK: - 麦克风采集：仅 onSeat && micOn && !forceMuted 时运行
@@ -837,29 +844,31 @@ final class EngineBridge: NSObject, ObservableObject {
         ensureAudioReady()
         if micTapInstalled { return }
         guardedAudio {
-            let input = audioEngine.inputNode
+            // 【决定性重构】采集用独立的 captureEngine，绝不碰 playEngine。
+            // 旧架构在这里 audioEngine.stop() 会掐断正在播放的对方音频——这是双向无声根因。
+            let input = captureEngine.inputNode
             let hw = input.inputFormat(forBus: 0)
             // 权限未定/被拒时硬件格式可能是 0 采样率，直接装 tap 会抛异常。
             guard hw.sampleRate > 0, hw.channelCount > 0 else { return }
-            // 【决定性修复】必须用硬件原生格式 hw 装 tap。
-            // iOS 26 上 installTap(format: 48k mono) 会让引擎做「硬件→单声道」转换，
-            // 该转换在部分机型/系统版本直接输出静音——这就是自电平恒为 0 的根因。
-            // 改为硬件原生格式采集（保证采到真实声音），再用 onCaptured 里的手写
-            // 线性插值重采样到协议 48k（不依赖 AVAudioConverter，避免它偶发产空帧）。
+            // 用硬件原生格式 hw 装 tap（避免系统单声道转换在 iOS 26 输出静音），
+            // 再用 onCaptured 手写线性插值重采样到协议 48k（与 Web 端算法一致）。
             inputFormat = hw
             converter = nil
-            if audioEngine.isRunning { audioEngine.stop() }
+            if captureEngine.isRunning { captureEngine.stop() }
             input.installTap(onBus: 0, bufferSize: 1024, format: hw) { [weak self] buf, _ in
                 self?.onCaptured(buffer: buf)
             }
             micTapInstalled = true
-            try? audioEngine.start()
+            try? captureEngine.start()
         }
     }
 
     private func stopMicCapture() {
         if micTapInstalled {
-            guardedAudio { audioEngine.inputNode.removeTap(onBus: 0) }
+            guardedAudio {
+                captureEngine.inputNode.removeTap(onBus: 0)
+                if captureEngine.isRunning { captureEngine.stop() }
+            }
             micTapInstalled = false
         }
         levelLock.lock(); selfLevel = 0; levelLock.unlock()
@@ -993,16 +1002,16 @@ final class EngineBridge: NSObject, ObservableObject {
                 node = existing
             } else {
                 node = AVAudioPlayerNode()
-                audioEngine.attach(node)
-                audioEngine.connect(node, to: audioEngine.mainMixerNode, format: playbackFormat)
+                playEngine.attach(node)
+                playEngine.connect(node, to: playEngine.mainMixerNode, format: playbackFormat)
                 playerNodes[id] = node
             }
             // 显式确保 mainMixer → 输出已连接（只连一次，避免重复连接抛异常）
             if !outputConnected {
-                try? audioEngine.connect(audioEngine.mainMixerNode, to: audioEngine.outputNode, format: nil)
+                try? playEngine.connect(playEngine.mainMixerNode, to: playEngine.outputNode, format: nil)
                 outputConnected = true
             }
-            if !audioEngine.isRunning { try? audioEngine.start() }
+            if !playEngine.isRunning { try? playEngine.start() }
             if !node.isPlaying { node.play() }
         }
     }
@@ -1011,7 +1020,7 @@ final class EngineBridge: NSObject, ObservableObject {
         guard let node = playerNodes.removeValue(forKey: id) else { return }
         guardedAudio {
             node.stop()
-            audioEngine.detach(node)
+            playEngine.detach(node)
         }
     }
 
@@ -1072,7 +1081,7 @@ final class EngineBridge: NSObject, ObservableObject {
                 "levels": peerLevels[id] ?? 0, "name": p["name"] ?? "",
             ])
         }
-        let hwFmt = audioEngine.inputNode.inputFormat(forBus: 0)
+        let hwFmt = captureEngine.inputNode.inputFormat(forBus: 0)
         let inRate = hwFmt.sampleRate
         levelLock.lock(); let nz = sentNonZero; let nf = sentFrames; levelLock.unlock()
         emit("onDiagnose", [
@@ -1080,7 +1089,7 @@ final class EngineBridge: NSObject, ObservableObject {
             "forceMuted": forceMuted, "deafen": deafen, "volume": volume,
             "selfLevel": sl, "audioCtx": "native-running", "peers": peerArr,
             "relay": ["mode": true, "sending": micTapInstalled, "receivers": receivers, "seq": relaySeq,
-                      "engine": audioEngine.isRunning, "inRate": inRate,
+                      "engine": playEngine.isRunning, "capEngine": captureEngine.isRunning, "inRate": inRate,
                       "inChannels": hwFmt.channelCount, "sentNonZero": nz, "sentFrames": nf],
         ])
     }

@@ -436,7 +436,7 @@ final class AppState: ObservableObject {
         if let relay = o["relay"] as? [String: Any] {
             let rate = (relay["inRate"] as? NSNumber)?.doubleValue ?? 0
             s += "中转: sending=\(relay["sending"] as? Bool ?? false) receivers=\((relay["receivers"] as? NSNumber)?.intValue ?? 0) seq=\((relay["seq"] as? NSNumber)?.intValue ?? 0)\n"
-            s += "引擎:\(relay["engine"] as? Bool ?? false) 输入采样率:\(Int(rate)) 声道:\((relay["inChannels"] as? NSNumber)?.intValue ?? 0)\n"
+            s += "播放引擎:\(relay["engine"] as? Bool ?? false) 采集引擎:\(relay["capEngine"] as? Bool ?? false) 输入采样率:\(Int(rate)) 声道:\((relay["inChannels"] as? NSNumber)?.intValue ?? 0)\n"
             s += "发送帧:\((relay["sentFrames"] as? NSNumber)?.intValue ?? 0) 非零样本:\((relay["sentNonZero"] as? NSNumber)?.intValue ?? 0)\n"
         }
         if let ps = o["peers"] as? [[String: Any]] {
