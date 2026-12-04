@@ -832,6 +832,14 @@ final class EngineBridge: NSObject, ObservableObject {
                 if !node.isPlaying { node.play() }
             }
         }
+        // 中断会丢弃已排程缓冲、completionHandler 可能不回调 → 重置前瞻计数，
+        // 让消费泵立即重新填满队列，避免恢复后因计数卡住而静音。
+        recvLock.lock()
+        for r in relayRecv.values {
+            r.scheduledFrames = 0
+            r.fade = 1
+        }
+        recvLock.unlock()
         if micTapInstalled {
             // 采集引擎中断后需要重装 tap（采集引擎独立，重装不影响播放引擎）
             guardedAudio { captureEngine.inputNode.removeTap(onBus: 0) }
