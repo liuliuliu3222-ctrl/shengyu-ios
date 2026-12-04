@@ -72,14 +72,15 @@ final class EngineBridge: NSObject, ObservableObject {
     private var sentFrames: Int = 0       // 已发送帧数（诊断用）
     private let levelLock = NSLock()
 
-    // 音频分帧发送队列：一次 tap 回调切成多帧后按 6ms 间隔逐帧发出，
-    // 避开服务端 5ms 限速（否则同一瞬间连发多帧会被丢弃）。
+    // 音频分帧发送队列：一次 tap 回调切成多帧后逐帧发出。
+    // 【卡顿根因修复】旧代码用固定 6ms 间隔发送：一次 tap(~4741样本≈99ms音频)切成5帧，
+    // 6ms×5=30ms 就把 99ms 的音频全部挤出去，剩下 70ms 空档——接收端听到"突发+静音"
+    // 的断续，即咔咔/电流声。且 6ms 只比服务端 5ms 限速多 1ms，定时器抖动就会丢帧。
+    // 新策略：每帧带上它代表的真实音频时长(样本数/采样率≈21ms)，按该时长调度下一帧，
+    // 使发送速度 == 说话速度，队列稳定、不丢帧、接收端播放连续。
     private var audioSendQueue: [[String: Any]] = []
-    // 【决定性修复】用 DispatchSourceTimer（GCD 定时器）而非 Timer.scheduledTimer。
-    // Timer 默认只跑在 RunLoop.default mode，用户在房间触摸屏幕/滑动列表/键盘弹出时
-    // RunLoop 切到 .tracking mode，Timer 会暂停 → iOS 停止发音频（这就是"iOS说话安卓听不见"）。
-    // GCD 定时器不受 RunLoop mode 影响，任何交互下都稳定发送。
-    private var audioSendTimer: DispatchSourceTimer?
+    private var audioSendActive = false    // 是否处于发送会话（房间内开麦）
+    private var audioSendPumping = false   // 自调度循环是否在运行（有 pending 的 asyncAfter）
     private let audioSendLock = NSLock()
     private let audioSendQueueQueue = DispatchQueue(label: "sy.audio.send.queue")
 
@@ -928,11 +929,9 @@ final class EngineBridge: NSObject, ObservableObject {
         sentNonZero = ints.filter { $0 != 0 }.count
         levelLock.unlock()
 
-        // 【决定性修复】服务端单帧上限 12288 字符；一次 tap 回调可能给 ~4741 样本，
-        // 整帧 base64 达 12600 字符会【被服务端静默丢弃】——这就是采集有声(seq在涨)
-        // 但对端永远收不到(receivers=0)的根因。必须切成与 Web 端一致的 1024 样本小帧。
-        // Web ScriptProcessor 每帧 1024 样本=2732 base64 字符，远低于上限，所以其他端正常。
-        // 服务端还有 5ms 限速：同一瞬间连发多帧会被丢，所以入队后由定时器按 6ms 逐帧发出。
+        // 服务端单帧上限 12288 字符，切成 1024 样本小帧（2732 字符，远低于上限）。
+        // 每帧记录它代表的真实音频时长（样本数/采样率），发送循环据此节奏匀速发出，
+        // 使发送速度 == 说话速度，避免"30ms突发5帧+70ms空档"造成的咔咔声。
         let frameSize = 1024
         var offset = 0
         audioSendLock.lock()
@@ -941,7 +940,11 @@ final class EngineBridge: NSObject, ObservableObject {
             let chunk = Array(ints[offset..<end])
             let bytes = chunk.withUnsafeBytes { Data($0) }
             relaySeq = (relaySeq + 1) & 0xffff
-            audioSendQueue.append(["type": "audio", "seq": relaySeq, "data": bytes.base64EncodedString()])
+            let dur = Double(chunk.count) / sampleRate
+            audioSendQueue.append([
+                "type": "audio", "seq": relaySeq,
+                "data": bytes.base64EncodedString(), "_dur": dur,
+            ])
             offset = end
         }
         // 队列过长说明网络发送跟不上采集，丢弃旧帧防延迟累积（保留最新 24 帧 ≈ 500ms）
@@ -950,27 +953,46 @@ final class EngineBridge: NSObject, ObservableObject {
         startAudioSendTimer()
     }
 
-    /// 按 6ms 间隔逐帧发送音频队列，避开服务端 5ms 限速。
-    /// 用 GCD 定时器（不受 RunLoop mode 影响），触摸/滑动/键盘弹出时照常发送。
+    /// 【卡顿根因修复】按每帧真实音频时长逐帧发送，使发送速度 == 说话速度。
+    /// 队列空时循环自动暂停（不空转），下次采集入队时重新唤醒。
+    /// 用 GCD 后台队列自调度（asyncAfter），不受 RunLoop mode 影响，任何交互下都稳定。
     private func startAudioSendTimer() {
-        if audioSendTimer != nil { return }
-        let t = DispatchSource.makeTimerSource(queue: audioSendQueueQueue)
-        t.schedule(deadline: .now() + 0.006, repeating: 0.006)
-        t.setEventHandler { [weak self] in
-            guard let self = self else { return }
-            self.audioSendLock.lock()
-            let item = self.audioSendQueue.isEmpty ? nil : self.audioSendQueue.removeFirst()
-            self.audioSendLock.unlock()
-            guard let obj = item else { return }
-            self.sendWS(obj)
-            self.levelLock.lock(); self.sentFrames += 1; self.levelLock.unlock()
-        }
-        audioSendTimer = t
-        t.resume()
+        audioSendLock.lock()
+        audioSendActive = true
+        if audioSendPumping { audioSendLock.unlock(); return }
+        audioSendPumping = true
+        audioSendLock.unlock()
+        pumpAudioSendQueue()
     }
+
+    private func pumpAudioSendQueue() {
+        audioSendLock.lock()
+        guard audioSendActive else {
+            audioSendPumping = false
+            audioSendLock.unlock()
+            return
+        }
+        let item = audioSendQueue.isEmpty ? nil : audioSendQueue.removeFirst()
+        let interval = (item?["_dur"] as? Double) ?? (1024.0 / sampleRate)
+        if item == nil { audioSendPumping = false }
+        audioSendLock.unlock()
+        guard var obj = item else { return }
+        // 剔除内部字段，只把协议字段发给服务端
+        obj.removeValue(forKey: "_dur")
+        sendWS(obj)
+        levelLock.lock(); sentFrames += 1; levelLock.unlock()
+        // 按本帧代表的真实音频时长安排下一帧——匀速，不突发、不空档
+        audioSendQueueQueue.asyncAfter(deadline: .now() + interval) { [weak self] in
+            self?.pumpAudioSendQueue()
+        }
+    }
+
     private func stopAudioSendTimer() {
-        audioSendTimer?.cancel(); audioSendTimer = nil
-        audioSendLock.lock(); audioSendQueue.removeAll(); audioSendLock.unlock()
+        audioSendLock.lock()
+        audioSendActive = false
+        audioSendPumping = false
+        audioSendQueue.removeAll()
+        audioSendLock.unlock()
     }
 
     // MARK: - 播放：relay 音频入队 + 抖动缓冲 + 排入 AVAudioPlayerNode
@@ -1114,7 +1136,7 @@ final class EngineBridge: NSObject, ObservableObject {
             "relay": ["mode": true, "sending": micTapInstalled, "receivers": receivers, "seq": relaySeq,
                       "engine": playEngine.isRunning, "capEngine": captureEngine.isRunning, "inRate": inRate,
                       "inChannels": hwFmt.channelCount, "sentNonZero": nz, "sentFrames": nf,
-                      "queue": qlen, "timer": audioSendTimer != nil],
+                      "queue": qlen, "timer": audioSendActive],
         ])
     }
 
@@ -1124,6 +1146,7 @@ final class EngineBridge: NSObject, ObservableObject {
         rttTimer?.invalidate()
         reconnectTimer?.invalidate()
         connectTimer?.invalidate()
-        audioSendTimer?.cancel()
+        audioSendActive = false
+        audioSendPumping = false
     }
 }

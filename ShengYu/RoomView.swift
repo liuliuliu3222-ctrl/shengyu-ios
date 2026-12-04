@@ -4,13 +4,25 @@ struct RoomView: View {
     @EnvironmentObject var state: AppState
     @State private var showNoticeEdit = false
     @State private var chatText = ""
-    @State private var keyboardHeight: CGFloat = 0
+    // 键盘顶部 Y（屏幕坐标）。初始为屏幕高度表示键盘收起；由键盘 frame 实时驱动。
+    @State private var keyboardTopY: CGFloat = UIScreen.main.bounds.height
     // 输入框焦点：键盘弹出时用它隐藏底部功能栏，避免整栏被键盘一起抬高。
     @FocusState private var chatFocused: Bool
 
+    /// 输入框底部应留的 inset：键盘弹出时 = 屏幕高度 - 键盘顶部Y（键盘遮挡的高度）；
+    /// 键盘收起时 = 安全区底部（home indicator）。这样输入框底边始终紧贴键盘上沿。
+    private func keyboardInset(_ geo: GeometryProxy) -> CGFloat {
+        let screenH = UIScreen.main.bounds.height
+        if keyboardTopY < screenH - 20 {
+            // 键盘弹出：遮挡高度 = 屏幕高度 - 键盘顶部，限制在合理范围防坐标算错顶飞
+            return min(max(0, screenH - keyboardTopY), screenH * 0.6)
+        }
+        return geo.safeAreaInsets.bottom
+    }
+
     var body: some View {
         GeometryReader { geo in
-            ZStack {
+            ZStack(alignment: .bottom) {
                 // 房间背景（可上传）——用 absoluteMediaURL 补全相对路径
                 if let u = absoluteMediaURL(state.roomBgURL) {
                     AsyncImage(url: u) { img in
@@ -32,30 +44,27 @@ struct RoomView: View {
                 }
                 .padding(.bottom, 74)   // 给底部输入框浮层留位置
 
-                // 输入框浮层：贴底；键盘弹出时精确抬到键盘正上方，不被遮挡
-                VStack {
-                    Spacer(minLength: 0)
-                    bottomBar
-                }
-                .padding(.bottom, keyboardHeight > 0 ? keyboardHeight : geo.safeAreaInsets.bottom)
+                // 输入框浮层：贴 ZStack 底部；键盘弹出时精确抬到键盘正上方，不被遮挡。
+                // 用键盘 frame 的 minY（键盘顶部在屏幕坐标的位置）反推 inset，
+                // 让输入框底边正好停在键盘顶边——由键盘自身位置驱动，自适应各种输入法高度。
+                bottomBar
+                    .padding(.bottom, keyboardInset(geo))
             }
-            // 【关键修复】整个视图统一禁用 SwiftUI 的自动键盘避让。
-            // 之前只在主内容 VStack 上 ignoresSafeArea(.keyboard)，输入框浮层没有——
-            // TextField 聚焦时 SwiftUI 自动把整页顶上去一次，再加手动 keyboardHeight 又顶一次，
-            // 于是输入框飞到麦位区、整页被抬高。现在避让只由 keyboardHeight 精确控制：只抬输入框。
-            .ignoresSafeArea(.keyboard, edges: .bottom)
         }
-        // 直接监听键盘高度：输入框随键盘精确上移，页面其余部分不动
+        // 【关键】忽略自动避让必须放在最外层（GeometryReader 之外）。
+        // 放在内层 ZStack 时，SwiftUI 仍会对 TextField 所在的整个视图树做一次自动避让，
+        // 再叠加手动 inset → 输入框被抬两次（"飞到麦位区/往上很多"）。最外层忽略后，
+        // 避让 100% 由下面的 keyboardInset 精确控制，输入框紧贴键盘顶部，不会多抬。
+        .ignoresSafeArea(.keyboard, edges: .bottom)
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
             guard let info = note.userInfo,
                   let frame = info[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
-            let h = UIScreen.main.bounds.height - frame.origin.y
-            // 限幅：键盘高度不应超过屏幕的一半，防止坐标系算错把输入框顶飞。
-            let capped = min(max(0, h), UIScreen.main.bounds.height * 0.5)
-            withAnimation(.easeOut(duration: 0.16)) { keyboardHeight = capped }
+            // 记录键盘顶部 Y（屏幕坐标）。frame.minY 即键盘上沿，收起时约等于屏幕高度。
+            let top = frame.minY
+            withAnimation(.easeOut(duration: 0.16)) { keyboardTopY = top }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
-            withAnimation(.easeOut(duration: 0.16)) { keyboardHeight = 0 }
+            withAnimation(.easeOut(duration: 0.16)) { keyboardTopY = UIScreen.main.bounds.height }
         }
         .animation(.easeInOut(duration: 0.18), value: chatFocused)
         .sheet(isPresented: $state.showDiagnose) { DiagnoseSheet() }
