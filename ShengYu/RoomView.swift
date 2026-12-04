@@ -22,7 +22,7 @@ struct RoomView: View {
                     C.bg.ignoresSafeArea()
                 }
 
-                // 主内容：完全忽略键盘，键盘弹出时 header/麦位/聊天区原地不动
+                // 主内容：键盘弹出时 header/麦位/聊天区原地不动
                 VStack(spacing: 0) {
                     header
                     noticeBar
@@ -30,7 +30,6 @@ struct RoomView: View {
                     audienceBar
                     chatPanel
                 }
-                .ignoresSafeArea(.keyboard)
                 .padding(.bottom, 74)   // 给底部输入框浮层留位置
 
                 // 输入框浮层：贴底；键盘弹出时精确抬到键盘正上方，不被遮挡
@@ -40,13 +39,20 @@ struct RoomView: View {
                 }
                 .padding(.bottom, keyboardHeight > 0 ? keyboardHeight : geo.safeAreaInsets.bottom)
             }
+            // 【关键修复】整个视图统一禁用 SwiftUI 的自动键盘避让。
+            // 之前只在主内容 VStack 上 ignoresSafeArea(.keyboard)，输入框浮层没有——
+            // TextField 聚焦时 SwiftUI 自动把整页顶上去一次，再加手动 keyboardHeight 又顶一次，
+            // 于是输入框飞到麦位区、整页被抬高。现在避让只由 keyboardHeight 精确控制：只抬输入框。
+            .ignoresSafeArea(.keyboard, edges: .bottom)
         }
         // 直接监听键盘高度：输入框随键盘精确上移，页面其余部分不动
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
             guard let info = note.userInfo,
                   let frame = info[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
             let h = UIScreen.main.bounds.height - frame.origin.y
-            withAnimation(.easeOut(duration: 0.16)) { keyboardHeight = max(0, h) }
+            // 限幅：键盘高度不应超过屏幕的一半，防止坐标系算错把输入框顶飞。
+            let capped = min(max(0, h), UIScreen.main.bounds.height * 0.5)
+            withAnimation(.easeOut(duration: 0.16)) { keyboardHeight = capped }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
             withAnimation(.easeOut(duration: 0.16)) { keyboardHeight = 0 }
