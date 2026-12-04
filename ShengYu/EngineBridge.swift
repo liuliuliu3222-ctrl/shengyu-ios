@@ -75,8 +75,13 @@ final class EngineBridge: NSObject, ObservableObject {
     // 音频分帧发送队列：一次 tap 回调切成多帧后按 6ms 间隔逐帧发出，
     // 避开服务端 5ms 限速（否则同一瞬间连发多帧会被丢弃）。
     private var audioSendQueue: [[String: Any]] = []
-    private var audioSendTimer: Timer?
+    // 【决定性修复】用 DispatchSourceTimer（GCD 定时器）而非 Timer.scheduledTimer。
+    // Timer 默认只跑在 RunLoop.default mode，用户在房间触摸屏幕/滑动列表/键盘弹出时
+    // RunLoop 切到 .tracking mode，Timer 会暂停 → iOS 停止发音频（这就是"iOS说话安卓听不见"）。
+    // GCD 定时器不受 RunLoop mode 影响，任何交互下都稳定发送。
+    private var audioSendTimer: DispatchSourceTimer?
     private let audioSendLock = NSLock()
+    private let audioSendQueueQueue = DispatchQueue(label: "sy.audio.send.queue")
 
     private class RelayRecv {
         var queue: [[Float]] = []
@@ -945,9 +950,12 @@ final class EngineBridge: NSObject, ObservableObject {
     }
 
     /// 按 6ms 间隔逐帧发送音频队列，避开服务端 5ms 限速。
+    /// 用 GCD 定时器（不受 RunLoop mode 影响），触摸/滑动/键盘弹出时照常发送。
     private func startAudioSendTimer() {
         if audioSendTimer != nil { return }
-        audioSendTimer = Timer.scheduledTimer(withTimeInterval: 0.006, repeats: true) { [weak self] _ in
+        let t = DispatchSource.makeTimerSource(queue: audioSendQueueQueue)
+        t.schedule(deadline: .now() + 0.006, repeating: 0.006)
+        t.setEventHandler { [weak self] in
             guard let self = self else { return }
             self.audioSendLock.lock()
             let item = self.audioSendQueue.isEmpty ? nil : self.audioSendQueue.removeFirst()
@@ -956,9 +964,11 @@ final class EngineBridge: NSObject, ObservableObject {
             self.sendWS(obj)
             self.levelLock.lock(); self.sentFrames += 1; self.levelLock.unlock()
         }
+        audioSendTimer = t
+        t.resume()
     }
     private func stopAudioSendTimer() {
-        audioSendTimer?.invalidate(); audioSendTimer = nil
+        audioSendTimer?.cancel(); audioSendTimer = nil
         audioSendLock.lock(); audioSendQueue.removeAll(); audioSendLock.unlock()
     }
 
@@ -1084,13 +1094,15 @@ final class EngineBridge: NSObject, ObservableObject {
         let hwFmt = captureEngine.inputNode.inputFormat(forBus: 0)
         let inRate = hwFmt.sampleRate
         levelLock.lock(); let nz = sentNonZero; let nf = sentFrames; levelLock.unlock()
+        audioSendLock.lock(); let qlen = audioSendQueue.count; audioSendLock.unlock()
         emit("onDiagnose", [
             "joined": joined, "selfId": selfId, "onSeat": onSeat, "micOn": micOn,
             "forceMuted": forceMuted, "deafen": deafen, "volume": volume,
             "selfLevel": sl, "audioCtx": "native-running", "peers": peerArr,
             "relay": ["mode": true, "sending": micTapInstalled, "receivers": receivers, "seq": relaySeq,
                       "engine": playEngine.isRunning, "capEngine": captureEngine.isRunning, "inRate": inRate,
-                      "inChannels": hwFmt.channelCount, "sentNonZero": nz, "sentFrames": nf],
+                      "inChannels": hwFmt.channelCount, "sentNonZero": nz, "sentFrames": nf,
+                      "queue": qlen, "timer": audioSendTimer != nil],
         ])
     }
 
@@ -1100,6 +1112,6 @@ final class EngineBridge: NSObject, ObservableObject {
         rttTimer?.invalidate()
         reconnectTimer?.invalidate()
         connectTimer?.invalidate()
-        audioSendTimer?.invalidate()
+        audioSendTimer?.cancel()
     }
 }
