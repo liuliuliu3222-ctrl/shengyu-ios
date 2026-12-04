@@ -87,6 +87,7 @@ final class EngineBridge: NSObject, ObservableObject {
         var queue: [[Float]] = []
         var buffered = 0
         var started = false
+        var lastFlushTime: TimeInterval = 0   // 上次出声时间，用于检测欠流后淡入
     }
     private var relayRecv: [String: RelayRecv] = [:]
     private let recvLock = NSLock()
@@ -1037,7 +1038,9 @@ final class EngineBridge: NSObject, ObservableObject {
     private func flushPlayback(from: String) {
         recvLock.lock()
         guard let r = relayRecv[from] else { recvLock.unlock(); return }
-        let keep = Int(sampleRate * 0.04)  // 40ms 抖动缓冲
+        // 【卡顿修复】40ms→120ms 抖动缓冲：服务端中转 + 移动网络抖动常达几十毫秒，
+        // 40ms 太小会频繁欠流 → playerNode 播完就静音 → 听到"咔咔/卡卡"。
+        let keep = Int(sampleRate * 0.12)
         if !r.started {
             if r.buffered < keep { recvLock.unlock(); return }
             r.started = true
@@ -1051,6 +1054,10 @@ final class EngineBridge: NSObject, ObservableObject {
                 r.queue.removeFirst()
             } else { break }
         }
+        // 检测欠流：距上次出声 > 150ms 说明中间断流了，本帧做 8ms 淡入，避免从静音突变产生咔哒。
+        let now = Date().timeIntervalSince1970
+        let needFadeIn = r.lastFlushTime > 0 && (now - r.lastFlushTime) > 0.15
+        if !toPlay.isEmpty { r.lastFlushTime = now }
         recvLock.unlock()
         guard !toPlay.isEmpty else { return }
 
@@ -1059,7 +1066,12 @@ final class EngineBridge: NSObject, ObservableObject {
             guard let buf = AVAudioPCMBuffer(pcmFormat: playbackFormat, frameCapacity: AVAudioFrameCount(toPlay.count)) else { return }
             buf.frameLength = AVAudioFrameCount(toPlay.count)
             if let ch = buf.floatChannelData {
-                for i in 0..<toPlay.count { ch[0][i] = toPlay[i] * gain }
+                let fadeN = needFadeIn ? min(toPlay.count, Int(sampleRate * 0.008)) : 0
+                for i in 0..<toPlay.count {
+                    var g = gain
+                    if fadeN > 0 && i < fadeN { g *= Float(i) / Float(fadeN) }
+                    ch[0][i] = toPlay[i] * g
+                }
             }
             ensurePlayer(for: from)
             playerNodes[from]?.scheduleBuffer(buf, at: nil, options: [], completionHandler: nil)
