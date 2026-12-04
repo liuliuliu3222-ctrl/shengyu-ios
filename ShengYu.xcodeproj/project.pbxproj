@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		B1B8F05D5C6EBFD103483484 /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FD8BCA296823373E3F69AFE /* AppState.swift */; };
 		E1C4118CAC40A4FBE4CF68BE /* EngineBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 059BA03CE27B96CFDD6275F5 /* EngineBridge.swift */; };
+		AD85AAB65F48B83514B79E6A /* FloatBallView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C06ECC157166D7C8A351E3B3 /* FloatBallView.swift */; };
 		18036320C9874823B8C390C2 /* LobbyView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1870AE5F0A557495712C468B /* LobbyView.swift */; };
 		CE5F86D665104A374DDBED98 /* LoginView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1835C0071DEBC8B8C0B80A5D /* LoginView.swift */; };
 		9BE09D046765C1F43019D027 /* MeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 418CD1122A7F24094AD7329E /* MeView.swift */; };
@@ -25,6 +26,7 @@
 /* Begin PBXFileReference section */
 		2FD8BCA296823373E3F69AFE /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };
 		059BA03CE27B96CFDD6275F5 /* EngineBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EngineBridge.swift; sourceTree = "<group>"; };
+		C06ECC157166D7C8A351E3B3 /* FloatBallView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FloatBallView.swift; sourceTree = "<group>"; };
 		1870AE5F0A557495712C468B /* LobbyView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LobbyView.swift; sourceTree = "<group>"; };
 		1835C0071DEBC8B8C0B80A5D /* LoginView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoginView.swift; sourceTree = "<group>"; };
 		418CD1122A7F24094AD7329E /* MeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeView.swift; sourceTree = "<group>"; };
@@ -65,6 +67,7 @@
 			children = (
 				2FD8BCA296823373E3F69AFE /* AppState.swift */,
 				059BA03CE27B96CFDD6275F5 /* EngineBridge.swift */,
+				C06ECC157166D7C8A351E3B3 /* FloatBallView.swift */,
 				1870AE5F0A557495712C468B /* LobbyView.swift */,
 				1835C0071DEBC8B8C0B80A5D /* LoginView.swift */,
 				418CD1122A7F24094AD7329E /* MeView.swift */,
@@ -162,6 +165,7 @@
 			files = (
 				B1B8F05D5C6EBFD103483484 /* AppState.swift in Sources */,
 				E1C4118CAC40A4FBE4CF68BE /* EngineBridge.swift in Sources */,
+				AD85AAB65F48B83514B79E6A /* FloatBallView.swift in Sources */,
 				18036320C9874823B8C390C2 /* LobbyView.swift in Sources */,
 				CE5F86D665104A374DDBED98 /* LoginView.swift in Sources */,
 				9BE09D046765C1F43019D027 /* MeView.swift in Sources */,

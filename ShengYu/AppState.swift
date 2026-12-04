@@ -13,6 +13,12 @@ final class AppState: ObservableObject {
     enum Screen { case launching, login, lobby, room, me }
     @Published var screen: Screen = .launching
 
+    // 底部 dock 栏当前页：0=大厅 1=房间 2=我的。
+    // 房间是大厅/我的之外的独立一页，进房后自动切到这里。
+    @Published var selectedTab: Int = 0
+    // 缩小到悬浮球：房间连接与音频保持，仅把房间页收起为可点击的悬浮球。
+    @Published var showFloatBall: Bool = false
+
     // 认证 / 资料
     @Published var token: String = UserDefaults.standard.string(forKey: "sy_token") ?? ""
     @Published var me = UserInfo()
@@ -43,6 +49,8 @@ final class AppState: ObservableObject {
     @Published var deafen: Bool = false
     @Published var earMonitor: Bool = false
     @Published var volume: Int = 80
+    // 回声消除：默认关（无损音质），可在设置里开启（系统 voiceChat + AEC）
+    @Published var echoCancellation: Bool = UserDefaults.standard.bool(forKey: "sy_aec")
 
     // UI 提示
     @Published var toast: String = ""
@@ -64,6 +72,8 @@ final class AppState: ObservableObject {
         engine.onEvent = { [weak self] event, json in
             DispatchQueue.main.async { self?.handle(event, parseJSON(json)) }
         }
+        // 同步引擎里持久化的回声消除开关到 UI
+        engine.call("getEchoCancellation()")
     }
 
     private func onEngineReady() {
@@ -101,7 +111,7 @@ final class AppState: ObservableObject {
                 token = t
                 UserDefaults.standard.set(t, forKey: "sy_token")
                 applyUser(u)
-                screen = .lobby
+                toLobby()
                 engine.call("listRooms()")
             } else {
                 showMsg("认证失败：\(o["error"] as? String ?? "")")
@@ -116,7 +126,7 @@ final class AppState: ObservableObject {
                 applyUser(u)
                 // 冷启动 token 有效 → 直接进大厅（launching/login 都覆盖）。
                 if !token.isEmpty && (screen == .launching || screen == .login) {
-                    screen = .lobby
+                    toLobby()
                     engine.call("listRooms()")
                 }
             } else {
@@ -201,6 +211,9 @@ final class AppState: ObservableObject {
             applyMembers(o["members"] as? [[String: Any]])
             applySeats(o["seats"] as? [Any])
             screen = .room
+            // 进房后把底部 dock 切到"房间"独立一页，并收起悬浮球
+            selectedTab = 1
+            showFloatBall = false
             engine.activateAudioSession()
             engine.startAudioKeepAlive()
             engine.call("ping()")
@@ -212,7 +225,7 @@ final class AppState: ObservableObject {
 
         case "onJoinDenied":
             showMsg(o["msg"] as? String ?? "无法进入房间")
-            screen = .lobby
+            toLobby()
 
         case "onPong":
             if let r = o["role"] as? String, !r.isEmpty { myRole = r }
@@ -292,6 +305,10 @@ final class AppState: ObservableObject {
             earMonitor = o["on"] as? Bool ?? false
             showMsg(earMonitor ? "耳返已开启（请戴耳机）" : "耳返已关闭")
 
+        case "onEchoCancellation":
+            echoCancellation = o["on"] as? Bool ?? false
+            showMsg(echoCancellation ? "回声消除已开启（音质可能有轻微处理）" : "回声消除已关闭，音质无损")
+
         case "onDeafen":
             if let on = o["on"] as? Bool { deafen = on }
 
@@ -365,6 +382,26 @@ final class AppState: ObservableObject {
             myRoomCode = rc
             UserDefaults.standard.set(rc, forKey: "sy_roomcode")
         }
+        // 【修复跳麦头像 bug】上传新头像后 onAvatar/onMe 会更新 me.avatar，
+        // 但 peers[selfId] 与 seats 里"自己"那格仍是旧头像（默认动物图）。
+        // 跳麦时先按旧 seat/peer 渲染出动物头像，再等异步刷新，就出现"先动物后真人"。
+        // 这里在资料变化时立刻把最新头像/昵称同步到 peers 与 seats，杜绝闪烁。
+        syncSelfIdentity()
+    }
+
+    /// 把自己的最新头像/昵称同步到 peers 与所有属于自己的麦位。
+    private func syncSelfIdentity() {
+        guard !selfId.isEmpty else { return }
+        if var p = peers[selfId] {
+            var changed = false
+            if !me.avatar.isEmpty, p.avatar != me.avatar { p.avatar = me.avatar; changed = true }
+            if !me.nickname.isEmpty, p.name != me.nickname { p.name = me.nickname; changed = true }
+            if changed { peers[selfId] = p }
+        }
+        for i in seats.indices where seats[i].id == selfId {
+            if !me.avatar.isEmpty, seats[i].avatar != me.avatar { seats[i].avatar = me.avatar }
+            if !me.nickname.isEmpty, seats[i].name != me.nickname { seats[i].name = me.nickname }
+        }
     }
 
     private func parsePeer(_ p: [String: Any]) -> Peer {
@@ -418,10 +455,19 @@ final class AppState: ObservableObject {
             }
             guard let id = sid, !id.isEmpty else { continue }  // null / 空位
             let p = peers[id]
+            // 自己这一格永远用本地最新头像/昵称；服务端下发的旧 avatar（默认动物图）
+            // 会在跳麦/心跳时被优先采用，造成"先动物头像再变真人头像"的闪烁。
+            let isSelf = (id == selfId)
+            let resolvedAvatar = isSelf
+                ? (me.avatar.isEmpty ? (obj?["avatar"] as? String ?? p?.avatar ?? "") : me.avatar)
+                : (obj?["avatar"] as? String ?? p?.avatar ?? "")
+            let resolvedName = isSelf
+                ? (me.nickname.isEmpty ? (obj?["name"] as? String ?? p?.name ?? "") : me.nickname)
+                : (obj?["name"] as? String ?? p?.name ?? "")
             newSeats[i] = Seat(index: i,
                                id: id,
-                               name: obj?["name"] as? String ?? p?.name ?? "",
-                               avatar: obj?["avatar"] as? String ?? p?.avatar ?? "",
+                               name: resolvedName,
+                               avatar: resolvedAvatar,
                                role: obj?["role"] as? String ?? p?.role ?? "member",
                                mic: obj?["mic"] as? Bool ?? p?.mic ?? false,
                                level: newSeats[i].level)
@@ -431,7 +477,7 @@ final class AppState: ObservableObject {
 
     private func formatDiagnose(_ o: [String: Any]) -> String {
         var s = ""
-        s += "登录:\(o["joined"] as? Bool ?? false)  在麦:\(o["onSeat"] as? Bool ?? false)  开麦:\(o["micOn"] as? Bool ?? false)\n"
+        s += "登录:\(o["joined"] as? Bool ?? false)  在麦:\(o["onSeat"] as? Bool ?? false)  开麦:\(o["micOn"] as? Bool ?? false)  回声消除:\(echoCancellation ? "开" : "关(无损)")\n"
         s += "音频上下文:\(o["audioCtx"] as? String ?? "-")  自电平:\((o["selfLevel"] as? NSNumber)?.intValue ?? -1)  音量:\((o["volume"] as? NSNumber)?.intValue ?? -1)\n"
         if let relay = o["relay"] as? [String: Any] {
             let rate = (relay["inRate"] as? NSNumber)?.doubleValue ?? 0
@@ -454,7 +500,18 @@ final class AppState: ObservableObject {
     func register(_ u: String, _ p: String, _ n: String) { engine.call("register(\(Self.js(u)),\(Self.js(p)),\(Self.js(n)))") }
     func logout() { engine.call("logout()") }
     func refreshRooms() { engine.call("listRooms()") }
-    func checkAndJoin(_ room: String) { engine.call("checkRoom(\(Self.js(room)))") }
+
+    /// "进入我的房间 / 加入某房间"统一入口。
+    /// 若引擎当前仍连着同一个房间（例如已缩小到悬浮球、或从房间 tab 切走），
+    /// 直接切回房间页，不重复发 join——重复 join 会让服务端把同一 id 当作新人，
+    /// 导致状态错乱而"进不去房间"。
+    func checkAndJoin(_ room: String) {
+        if screen == .room && !room.isEmpty && roomCode == room {
+            restoreFromFloatBall()
+            return
+        }
+        engine.call("checkRoom(\(Self.js(room)))")
+    }
 
     func doJoin(_ room: String) {
         roomCode = room
@@ -464,12 +521,45 @@ final class AppState: ObservableObject {
         engine.call("join(\(Self.js(room)))")
     }
 
+    /// 真正离开房间（退出到登录/大厅并断开连接）。
     func leaveRoomToLobby() {
         engine.call("leave()")
         engine.deactivateAudioSession()
-        screen = .lobby
+        toLobby()
         chats = []
         latencyMs = -1
+    }
+
+    /// 切回大厅 tab 的统一点：清悬浮球、选中大厅页。
+    private func toLobby() {
+        screen = .lobby
+        selectedTab = 0
+        showFloatBall = false
+    }
+
+    /// 缩小到悬浮球：房间连接、麦位、音频全部保持，只把房间页收起。
+    func minimizeToFloatBall() {
+        guard screen == .room else { return }
+        showFloatBall = true
+        selectedTab = 0
+    }
+
+    /// 点击悬浮球回到房间页（不重新 join）。
+    func restoreFromFloatBall() {
+        guard !roomCode.isEmpty else {
+            showFloatBall = false
+            selectedTab = 0
+            return
+        }
+        showFloatBall = false
+        screen = .room
+        selectedTab = 1
+    }
+
+    /// 从悬浮球彻底退出房间。
+    func exitRoomFromFloatBall() {
+        showFloatBall = false
+        leaveRoomToLobby()
     }
 
     func takeSeat(_ i: Int) { engine.call("takeSeat(\(i))") }
@@ -477,6 +567,7 @@ final class AppState: ObservableObject {
     func toggleMic() { micOn.toggle(); engine.call("setMic(\(micOn))") }
     func toggleDeafen() { deafen.toggle(); engine.call("setDeafen(\(deafen))") }
     func toggleEar() { engine.call("setEarMonitor(\(!earMonitor))") }
+    func toggleEchoCancellation() { engine.call("setEchoCancellation(\(!echoCancellation))") }
     func sendChat(_ t: String) { if !t.isEmpty { engine.call("chat(\(Self.js(t)))") } }
     func publish(_ on: Bool, _ name: String) { engine.call("publishRoom(\(on),\(Self.js(name)))") }
     func setNotice(_ t: String) { engine.call("setNotice(\(Self.js(t)))") }

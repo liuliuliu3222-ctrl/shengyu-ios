@@ -109,6 +109,13 @@ final class EngineBridge: NSObject, ObservableObject {
     private let sampleRate: Double = 48000
     private let relayRate: Double = 48000
 
+    /// 回声消除(AEC)开关：默认关闭以保持无损音质（.default 模式不做任何系统 DSP）。
+    /// 开启后音频会话切到 .voiceChat，由系统做回声消除——但系统 voiceChat 链会连带
+    /// 增益控制/噪声抑制，音质会有轻微处理。可在设置里随时切换。
+    private var echoCancellation: Bool = UserDefaults.standard.bool(forKey: "sy_aec") {
+        didSet { UserDefaults.standard.set(echoCancellation, forKey: "sy_aec") }
+    }
+
     override init() {
         super.init()
         // 【启动闪退修复】App 启动最早期绝不能碰音频：此刻音频会话尚未就绪、
@@ -261,6 +268,8 @@ final class EngineBridge: NSObject, ObservableObject {
         case "setRole": setRole(str(0), str(1))
         case "transfer": transfer(str(0))
         case "publishRoom": publishRoom(bool(0), str(1))
+        case "setEchoCancellation": setEchoCancellation(bool(0))
+        case "getEchoCancellation": emit("onEchoCancellation", ["on": echoCancellation])
         case "ping": ping()
         case "diagnose": diagnose()
         default: break
@@ -798,10 +807,11 @@ final class EngineBridge: NSObject, ObservableObject {
     private func ensureAudioReady() {
         guardedAudio {
             let s = AVAudioSession.sharedInstance()
-            if s.category != .playAndRecord || s.mode != .default {
-                // 去掉 .allowBluetoothHFP：它会把输入路由切到蓝牙 HFP，
-                // 没连蓝牙时也可能让内置麦克风变静音。输入固定走内置麦，输出仍可走扬声器/耳机。
-                try? s.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+            // AEC 关：.default 模式——整条链路零系统 DSP，音质无损（默认）。
+            // AEC 开：.voiceChat 模式——系统级回声消除（会连带轻微增益/降噪处理）。
+            let wantMode: AVAudioSession.Mode = echoCancellation ? .voiceChat : .default
+            if s.category != .playAndRecord || s.mode != wantMode {
+                try? s.setCategory(.playAndRecord, mode: wantMode, options: [.defaultToSpeaker])
             }
             try? s.setPreferredSampleRate(sampleRate)
             try? s.setPreferredIOBufferDuration(0.01)
@@ -809,6 +819,18 @@ final class EngineBridge: NSObject, ObservableObject {
             try? s.setActive(true, options: [.notifyOthersOnDeactivation])
             audioSessionConfigured = true
         }
+    }
+
+    /// 切换回声消除。切换会重建音频会话，需要停/启采集以让新 mode 生效。
+    func setEchoCancellation(_ on: Bool) {
+        echoCancellation = on
+        if joined {
+            let wasTap = micTapInstalled
+            if wasTap { stopMicCapture() }
+            ensureAudioReady()
+            if wasTap { applyMicCapture() }
+        }
+        emit("onEchoCancellation", ["on": echoCancellation])
     }
 
     /// 引擎启动的唯二入口都用它。装 input tap 前必须先 stop，装好再 start，

@@ -3,6 +3,7 @@ import SwiftUI
 struct RoomView: View {
     @EnvironmentObject var state: AppState
     @State private var showNoticeEdit = false
+    @State private var showPublish = false
     @State private var chatText = ""
     // 键盘顶部 Y（屏幕坐标）。初始为屏幕高度表示键盘收起；由键盘 frame 实时驱动。
     @State private var keyboardTopY: CGFloat = UIScreen.main.bounds.height
@@ -70,8 +71,8 @@ struct RoomView: View {
         .sheet(isPresented: $state.showDiagnose) { DiagnoseSheet() }
         .sheet(item: $state.profilePeer) { p in ProfileSheet(peer: p) }
         .sheet(isPresented: $showNoticeEdit) { NoticeEditSheet() }
-        // 【修复】房间页此前漏接设置面板，导致点"更多"没有任何反应。
-        .sheet(isPresented: $state.showSettings) { SettingsView() }
+        .sheet(isPresented: $showPublish) { PublishSheet() }
+        // 设置面板由 MainTabView 统一挂载，避免房间页与大厅页重复弹。
     }
 
     // MARK: - 顶部
@@ -84,14 +85,27 @@ struct RoomView: View {
                 Text("房间ID: \(state.roomCode)").font(.system(size: 11)).foregroundColor(C.sub)
             }
             Spacer()
+            // 发布房间入口（房主可见）：此前 iOS 房间页没有发布功能，
+            // 大厅虽有发布按钮，但用户希望在房间里也能直接发布/取消发布。
+            if isOwnerOrAdmin() {
+                Button { showPublish = true } label: {
+                    Text(state.roomPublished ? "已发布" : "发布房间")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(state.roomPublished ? C.green : C.bg)
+                        .padding(.horizontal, 10).frame(height: 28)
+                        .background(state.roomPublished ? C.green.opacity(0.15) : C.green)
+                        .cornerRadius(14)
+                }
+            }
             HStack(spacing: 4) {
                 Circle().fill(state.connOK ? C.green : C.gold).frame(width: 6, height: 6)
                 Text(state.latencyMs < 0 ? "连接中" : "已连接·\(state.latencyMs)ms")
                     .font(.system(size: 11)).foregroundColor(C.sub)
             }
-            Button { state.leaveRoomToLobby() } label: {
-                Image(systemName: "xmark").font(.system(size: 15)).foregroundColor(C.sub)
-                    .frame(width: 30, height: 30).background(C.bgCard.opacity(0.8)).cornerRadius(15)
+            // 关闭按钮改为"缩小到悬浮球"：房间连接/音频保持，点悬浮球再回来。
+            Button { state.minimizeToFloatBall() } label: {
+                Image(systemName: "minus.circle.fill").font(.system(size: 20)).foregroundColor(C.sub)
+                    .frame(width: 30, height: 30)
             }
         }
         .padding(.horizontal, 14).padding(.top, 8)
@@ -158,11 +172,12 @@ struct RoomView: View {
             .buttonStyle(.plain)
         }
         .padding(.horizontal, 14)
-        .frame(height: 46)
-        .frame(maxWidth: 320)          // 宽度加大：不再缩得过小
+        .frame(height: 48)
+        .frame(maxWidth: .infinity)    // 左右贴边：左边到最左、右边到最右
         .background(C.bgCard)
-        .cornerRadius(12)
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(C.stroke, lineWidth: 1))
+        .cornerRadius(20)              // 四周更圆
+        .overlay(RoundedRectangle(cornerRadius: 20).stroke(C.stroke, lineWidth: 1))
+        .padding(.horizontal, 12)      // 仅保留贴边的安全间距
         .padding(.top, 22)             // 麦下栏整体下移
         .sheet(isPresented: $state.showAudienceList) { AudienceListSheet() }
     }

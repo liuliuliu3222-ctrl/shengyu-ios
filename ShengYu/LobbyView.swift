@@ -6,34 +6,20 @@ struct LobbyView: View {
     @State private var showPublish = false
 
     var body: some View {
-        // iOS 26 原生 TabView：底栏自动呈现系统级 Liquid Glass 液态玻璃效果
-        TabView {
-            NavigationStack {
-                lobbyContent
-                    .navigationTitle("声域")
-                    .toolbar {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button { state.showSettings = true } label: {
-                                Image(systemName: "gearshape").foregroundColor(C.sub)
-                            }
+        // 大厅现在是独立的一页（放在 MainTabView 里），房间已拆成独立 dock 页。
+        // 这里只保留大厅内容本身，不再内嵌 TabView / fullScreenCover。
+        NavigationStack {
+            lobbyContent
+                .navigationTitle("声域")
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button { state.showSettings = true } label: {
+                            Image(systemName: "gearshape").foregroundColor(C.sub)
                         }
                     }
-            }
-            .tabItem { Label("大厅", systemImage: "house.fill") }
-
-            NavigationStack {
-                MeView()
-                    .navigationTitle("我的")
-            }
-            .tabItem { Label("我的", systemImage: "person.fill") }
+                }
         }
-        // 进房后全屏覆盖房间页
-        .fullScreenCover(isPresented: Binding(
-            get: { state.screen == .room },
-            set: { if !$0 { state.leaveRoomToLobby() } }
-        )) { RoomView() }
         .sheet(isPresented: $showPublish) { PublishSheet() }
-        .sheet(isPresented: $state.showSettings) { SettingsView() }
         .onAppear { state.refreshRooms() }
     }
 

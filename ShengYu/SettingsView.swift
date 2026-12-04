@@ -56,6 +56,22 @@ struct SettingsView: View {
                         }
                         .padding(14).background(C.bgCard).cornerRadius(12)
                     }
+                    // 回声消除开关：音频为 48k PCM16 裸流，无压缩、无降噪。
+                    // 开 AEC 会让系统切 voiceChat 链（轻微音质处理），关则全程无损。
+                    Button { state.toggleEchoCancellation() } label: {
+                        HStack {
+                            Image(systemName: "waveform.path.ecg").foregroundColor(state.echoCancellation ? C.green : C.sub)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("回声消除").font(.system(size: 14)).foregroundColor(C.text)
+                                Text(state.echoCancellation ? "已开（系统处理，音质轻微处理）" : "已关（48k 无损、无降噪）")
+                                    .font(.system(size: 11)).foregroundColor(C.sub)
+                            }
+                            Spacer()
+                            Image(systemName: state.echoCancellation ? "checkmark.circle.fill" : "circle")
+                                .foregroundColor(state.echoCancellation ? C.green : C.sub)
+                        }
+                        .padding(14).background(C.bgCard).cornerRadius(12)
+                    }
                     Button { state.uploadRoomBg(""); dismiss() } label: {
                         HStack {
                             Image(systemName: "photo").foregroundColor(C.blue)
@@ -117,12 +133,24 @@ struct PublishSheet: View {
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(C.stroke, lineWidth: 1))
                 Text("发布后房间会出现在大厅列表").font(.system(size: 12)).foregroundColor(C.sub)
                 Button { state.publish(true, name); dismiss() } label: {
-                    Text("发布房间").font(.system(size: 15, weight: .semibold)).foregroundColor(.white)
+                    Text(state.roomPublished ? "更新房间信息" : "发布房间")
+                        .font(.system(size: 15, weight: .semibold)).foregroundColor(.white)
                         .frame(maxWidth: .infinity).frame(height: 44).background(C.green).cornerRadius(11)
+                }
+                // 已发布时提供取消发布入口（房间内、大厅共用同一面板）
+                if state.roomPublished {
+                    Button { state.publish(false, name); dismiss() } label: {
+                        Text("取消发布")
+                            .font(.system(size: 14, weight: .medium)).foregroundColor(C.red)
+                            .frame(maxWidth: .infinity).frame(height: 42)
+                            .background(C.red.opacity(0.12)).cornerRadius(11)
+                    }
                 }
                 Spacer()
             }.padding(16).background(C.bg)
             .navigationTitle("发布房间").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("完成"){dismiss()}.foregroundColor(C.sub) } }
+            .onAppear { name = state.roomName }
         }
     }
 }

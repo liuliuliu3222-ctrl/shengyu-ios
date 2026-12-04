@@ -53,8 +53,16 @@ struct AvatarView: View {
             if let u = absoluteMediaURL(url) {
                 AsyncImage(url: u) { phase in
                     switch phase {
-                    case .success(let img): img.resizable().scaledToFill()
-                    default: Text(placeholder).font(.system(size: size * 0.5))
+                    case .success(let img):
+                        // 图片加载完成后直接铺满圆形，不再叠加 emoji 占位，避免"动物头像底"透出。
+                        img.resizable().scaledToFill()
+                    case .failure:
+                        Text(placeholder).font(.system(size: size * 0.5))
+                    default:
+                        // 【修复】加载过程中显示纯色占位，而不是动物 emoji。
+                        // 跳麦时旧的动物占位头像会先闪现再被真人头像替换，就是这里 default 分支
+                        // 显示 placeholder 造成的；改成中性纯色后不再闪动物头像。
+                        Color.clear
                     }
                 }
             } else {
