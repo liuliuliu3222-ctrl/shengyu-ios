@@ -61,6 +61,12 @@ final class EngineBridge: NSObject, ObservableObject {
     private var inputFormat: AVAudioFormat?
     private var converter: AVAudioConverter?
     private var micTapInstalled = false
+    // 【AEC 修复】回声消除开启时，麦克风 tap 必须装在"播放引擎"的 inputNode 上：
+    // 系统 VPIO 的回声参考取自同一引擎的输出总线（即正在播放的对端声音）。
+    // 若采集/播放分属两个引擎，VPIO 拿不到参考 → AEC 形同虚设（这正是"回声消除没用"的根因）。
+    private var micTapOnPlayEngine = false
+    // 系统语音处理(VPIO)是否已启用：AEC 开=开 VP，关=关 VP（保持无损）。
+    private var voiceProcessingEnabled = false
     private var audioSessionConfigured = false
     private var outputConnected = false
     private var meterTimer: Timer?
@@ -811,24 +817,82 @@ final class EngineBridge: NSObject, ObservableObject {
             // AEC 开：.voiceChat 模式——系统级回声消除（会连带轻微增益/降噪处理）。
             let wantMode: AVAudioSession.Mode = echoCancellation ? .voiceChat : .default
             if s.category != .playAndRecord || s.mode != wantMode {
-                try? s.setCategory(.playAndRecord, mode: wantMode, options: [.defaultToSpeaker])
+                try? s.setCategory(.playAndRecord, mode: wantMode, options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP])
             }
             try? s.setPreferredSampleRate(sampleRate)
             try? s.setPreferredIOBufferDuration(0.01)
             // 无条件重激活：中断后必须重试，setActive(true) 本身幂等
             try? s.setActive(true, options: [.notifyOthersOnDeactivation])
             audioSessionConfigured = true
+
+            // 【AEC 关键修复】真正启用系统回声消除：在播放引擎的 inputNode 上开 voice processing。
+            // 只切 .voiceChat mode 而不调这个 API，系统不会做 AEC——这是之前"开关没用"的根因之一。
+            // 【根因之二】VPIO 的回声参考取自引擎输出总线(mainMixer→outputNode)。必须先建好
+            // 播放图再启用 VP，否则 AEC 初始化时 output bus 为空、没有参考可减 → 形同虚设。
+            if echoCancellation && !voiceProcessingEnabled {
+                if !outputConnected {
+                    try? playEngine.connect(playEngine.mainMixerNode, to: playEngine.outputNode, format: nil)
+                    outputConnected = true
+                }
+                if (try? playEngine.inputNode.setVoiceProcessingEnabled(true)) != nil {
+                    voiceProcessingEnabled = true
+                    // VP 开启后 inputNode 输出格式可能变化，采集必须重新读取格式重装 tap。
+                    if micTapInstalled {
+                        playEngine.inputNode.removeTap(onBus: 0)
+                        micTapInstalled = false
+                    }
+                }
+            } else if !echoCancellation && voiceProcessingEnabled {
+                if (try? playEngine.inputNode.setVoiceProcessingEnabled(false)) != nil {
+                    voiceProcessingEnabled = false
+                    if micTapInstalled {
+                        playEngine.inputNode.removeTap(onBus: 0)
+                        micTapInstalled = false
+                    }
+                }
+            }
         }
     }
 
-    /// 切换回声消除。切换会重建音频会话，需要停/启采集以让新 mode 生效。
+    /// 切换回声消除。系统 VPIO 必须在引擎"未运行"时启用，且采集节点会随 VP 变化，
+    /// 因此需要停播放引擎→重建 audio session/VP→重启引擎→重装采集，全链路重建才生效。
     func setEchoCancellation(_ on: Bool) {
+        guard echoCancellation != on else { return }
         echoCancellation = on
         if joined {
-            let wasTap = micTapInstalled
-            if wasTap { stopMicCapture() }
+            // 1) 停掉麦克风与播放引擎（VPIO 只能在 stop 状态切换）
+            stopMicCapture()
+            stopAudioSendTimer()
+            guardedAudio {
+                if playEngine.isRunning { playEngine.stop() }
+                if captureEngine.isRunning { captureEngine.stop() }
+            }
+            // 2) 清空所有对端播放节点与排程游标——引擎重启后时间轴归零，必须重建
+            guardedAudio {
+                for node in playerNodes.values {
+                    node.stop()
+                    playEngine.detach(node)   // 必须 detach，否则重建时重复 attach 抛异常
+                }
+            }
+            recvLock.lock()
+            for r in relayRecv.values {
+                r.nextScheduleTime = 0
+                r.queue.removeAll()
+                r.buffered = 0
+                r.started = false
+                r.fade = 1
+                r.lastSample = 0
+            }
+            recvLock.unlock()
+            playerNodes.removeAll()
+            outputConnected = false
+            // 3) 重建音频会话 +  voice processing
+            audioSessionConfigured = false
             ensureAudioReady()
-            if wasTap { applyMicCapture() }
+            // 4) 重启播放引擎，恢复在麦上的采集
+            guardedAudio { if !playEngine.isRunning { try? playEngine.start() } }
+            applyMicCapture()
+            if onSeat && micOn && !forceMuted { startAudioSendTimer() }
         }
         emit("onEchoCancellation", ["on": echoCancellation])
     }
@@ -866,8 +930,11 @@ final class EngineBridge: NSObject, ObservableObject {
         }
         recvLock.unlock()
         if micTapInstalled {
-            // 采集引擎中断后需要重装 tap（采集引擎独立，重装不影响播放引擎）
-            guardedAudio { captureEngine.inputNode.removeTap(onBus: 0) }
+            // 中断后 tap 需重装到当前采集所在的引擎（AEC=playEngine，非AEC=captureEngine）
+            guardedAudio {
+                if micTapOnPlayEngine { playEngine.inputNode.removeTap(onBus: 0) }
+                else { captureEngine.inputNode.removeTap(onBus: 0) }
+            }
             micTapInstalled = false
             applyMicCapture()
         }
@@ -894,32 +961,64 @@ final class EngineBridge: NSObject, ObservableObject {
         ensureAudioReady()
         if micTapInstalled { return }
         guardedAudio {
-            // 【决定性重构】采集用独立的 captureEngine，绝不碰 playEngine。
-            // 旧架构在这里 audioEngine.stop() 会掐断正在播放的对方音频——这是双向无声根因。
-            let input = captureEngine.inputNode
+            // 【AEC 分支】回声消除开启时，采集必须挂在"播放引擎"的 inputNode：
+            // VPIO 的回声参考取自同一引擎的输出总线（正在播放的对端声音），才能把
+            // 麦克风里串进来的对端声音减掉。关闭 AEC 时维持独立 captureEngine（无损、互不打断）。
+            let engine: AVAudioEngine
+            let input: AVAudioInputNode
+            if echoCancellation && voiceProcessingEnabled {
+                engine = playEngine
+                input = playEngine.inputNode
+                micTapOnPlayEngine = true
+                // 单引擎方案：停 playEngine 装 tap 会重置其时间轴，必须清空所有对端的
+                // 排程游标，否则泵会按旧的大 sampleTime 排程 → 长时间静音。
+                recvLock.lock()
+                for r in relayRecv.values {
+                    r.nextScheduleTime = 0
+                    r.queue.removeAll()
+                    r.buffered = 0
+                    r.started = false
+                    r.fade = 1
+                }
+                recvLock.unlock()
+                for node in playerNodes.values { node.stop() }
+            } else {
+                engine = captureEngine
+                input = captureEngine.inputNode
+                micTapOnPlayEngine = false
+            }
             let hw = input.inputFormat(forBus: 0)
             // 权限未定/被拒时硬件格式可能是 0 采样率，直接装 tap 会抛异常。
             guard hw.sampleRate > 0, hw.channelCount > 0 else { return }
-            // 用硬件原生格式 hw 装 tap（避免系统单声道转换在 iOS 26 输出静音），
-            // 再用 onCaptured 手写线性插值重采样到协议 48k（与 Web 端算法一致）。
+            // 用硬件原生格式 hw 装 tap，再用 onCaptured 手写线性插值重采样到协议 48k。
+            // 开 VP 后 inputNode 输出已是 48k 单声道，resampleTo48k 会走零转换快路径。
             inputFormat = hw
             converter = nil
-            if captureEngine.isRunning { captureEngine.stop() }
+            if engine.isRunning { engine.stop() }
             input.installTap(onBus: 0, bufferSize: 1024, format: hw) { [weak self] buf, _ in
                 self?.onCaptured(buffer: buf)
             }
             micTapInstalled = true
-            try? captureEngine.start()
+            try? engine.start()
+            // AEC 模式下若已有对端在播放，重启引擎后需恢复这些 playerNode
+            if micTapOnPlayEngine {
+                for node in playerNodes.values { if !node.isPlaying { node.play() } }
+            }
         }
     }
 
     private func stopMicCapture() {
         if micTapInstalled {
             guardedAudio {
-                captureEngine.inputNode.removeTap(onBus: 0)
-                if captureEngine.isRunning { captureEngine.stop() }
+                let engine: AVAudioEngine = micTapOnPlayEngine ? playEngine : captureEngine
+                let input = micTapOnPlayEngine ? playEngine.inputNode : captureEngine.inputNode
+                input.removeTap(onBus: 0)
+                // AEC 模式下 playEngine 同时承担播放，不能 stop（否则掐断对方声音），
+                // 只移除 tap 即可停止采集；非 AEC 的独立采集引擎则可安全 stop。
+                if !micTapOnPlayEngine && engine.isRunning { engine.stop() }
             }
             micTapInstalled = false
+            micTapOnPlayEngine = false
         }
         levelLock.lock(); selfLevel = 0; levelLock.unlock()
     }
@@ -1064,8 +1163,8 @@ final class EngineBridge: NSObject, ObservableObject {
         if r == nil { r = RelayRecv(); relayRecv[from] = r! }
         r!.queue.append(floats)
         r!.buffered += floats.count
-        // 消费端驱动：攒够 40ms 才开始出声（对齐 Web preNeed），避免刚建流时反复欠流。
-        if !r!.started && r!.buffered >= Int(sampleRate * 0.04) { r!.started = true }
+        // 消费端驱动：攒够 20ms 就开始出声（由 40ms 降下来），减少首句被吞/启动延迟。
+        if !r!.started && r!.buffered >= Int(sampleRate * 0.02) { r!.started = true }
         recvLock.unlock()
 
         // 播放由独立的消费泵按硬件节奏匀速驱动，不随本帧到达时刻 schedule。
@@ -1105,7 +1204,9 @@ final class EngineBridge: NSObject, ObservableObject {
     /// - 欠流用 lastSample 平滑淡出（含缺口预扣减，逐行对齐 Web），绝不硬填 0 → 无电音。
     private func pumpOneFrame(for id: String) {
         let chunkFrames = Int(sampleRate * 0.02)          // 20ms 分片
-        let aheadFrames = chunkFrames * 8                 // 160ms 前瞻（吸收偶发抖动尖峰）
+        // 【延迟优化】前瞻由 8 片(160ms)降到 6 片(120ms)：端到端缓冲延迟减少约 60ms。
+        // 保留 6 片仍足以吸收常规网络抖动，不会退回"突发+空档"的卡顿。
+        let aheadFrames = chunkFrames * 6
         let gain: Float = deafen ? 0 : Float(volume) / 100.0
 
         guardedAudio {
