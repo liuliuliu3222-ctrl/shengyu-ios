@@ -947,8 +947,9 @@ final class EngineBridge: NSObject, ObservableObject {
             ])
             offset = end
         }
-        // 队列过长说明网络发送跟不上采集，丢弃旧帧防延迟累积（保留最新 24 帧 ≈ 500ms）
-        if audioSendQueue.count > 24 { audioSendQueue.removeFirst(audioSendQueue.count - 24) }
+        // 队列过长说明网络发送跟不上采集，丢弃旧帧防延迟累积。
+        // 上限提到 48 帧(≈1s)：给 asyncAfter 调度抖动留足缓冲，避免偶发触顶丢帧造成卡顿。
+        if audioSendQueue.count > 48 { audioSendQueue.removeFirst(audioSendQueue.count - 48) }
         audioSendLock.unlock()
         startAudioSendTimer()
     }
@@ -973,7 +974,7 @@ final class EngineBridge: NSObject, ObservableObject {
             return
         }
         let item = audioSendQueue.isEmpty ? nil : audioSendQueue.removeFirst()
-        let interval = (item?["_dur"] as? Double) ?? (1024.0 / sampleRate)
+        let dur = (item?["_dur"] as? Double) ?? (1024.0 / sampleRate)
         if item == nil { audioSendPumping = false }
         audioSendLock.unlock()
         guard var obj = item else { return }
@@ -981,8 +982,11 @@ final class EngineBridge: NSObject, ObservableObject {
         obj.removeValue(forKey: "_dur")
         sendWS(obj)
         levelLock.lock(); sentFrames += 1; levelLock.unlock()
-        // 按本帧代表的真实音频时长安排下一帧——匀速，不突发、不空档
-        audioSendQueueQueue.asyncAfter(deadline: .now() + interval) { [weak self] in
+        // 按本帧真实音频时长安排下一帧，并 ×0.9 快 10% 抵消 asyncAfter 的调度开销
+        // （每帧实际延迟比设定多 1-3ms，不补偿会逐批积压、约6秒后触顶丢帧→周期性卡顿）。
+        // 快 10% 后发完一批 88.9ms < tap 周期 98.8ms，队列持续排空不积压；
+        // 最小帧间隔 13.4ms×0.9=12.1ms 仍远大于服务端 5ms 限速，不会丢帧。
+        audioSendQueueQueue.asyncAfter(deadline: .now() + dur * 0.9) { [weak self] in
             self?.pumpAudioSendQueue()
         }
     }
@@ -1060,9 +1064,10 @@ final class EngineBridge: NSObject, ObservableObject {
     private func flushPlayback(from: String) {
         recvLock.lock()
         guard let r = relayRecv[from] else { recvLock.unlock(); return }
-        // 【卡顿修复】40ms→120ms 抖动缓冲：服务端中转 + 移动网络抖动常达几十毫秒，
-        // 40ms 太小会频繁欠流 → playerNode 播完就静音 → 听到"咔咔/卡卡"。
-        let keep = Int(sampleRate * 0.12)
+        // 【卡顿修复】抖动缓冲 120ms→180ms：服务端中转 + 移动网络抖动常达几十毫秒，
+        // 缓冲偏小会频繁欠流 → playerNode 播完就静音 → 听到"咔咔/一卡一卡"。
+        // 180ms 能吸收绝大多数抖动；对讲场景这点延迟可接受。
+        let keep = Int(sampleRate * 0.18)
         if !r.started {
             if r.buffered < keep { recvLock.unlock(); return }
             r.started = true
