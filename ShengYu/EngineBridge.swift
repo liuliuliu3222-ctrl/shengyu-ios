@@ -92,7 +92,10 @@ final class EngineBridge: NSObject, ObservableObject {
         // 消费端驱动的平滑欠流（对齐 Web 端 engine.js 的 lastSample/fade）
         var lastSample: Float = 0          // 最后输出的采样值，欠流时用它淡出
         var fade: Float = 1                // 淡出系数，1=满，欠流时递减
-        var scheduledFrames = 0            // 已排入 playerNode、尚未播完的样本数（维持前瞻用）
+        // 消费端驱动的精确排程游标：下一个 buffer 要排到的绝对 sampleTime（节点时间轴）。
+        // 用节点自身播放时钟算差额，首尾相接排程——播放速率完全由音频硬件锁定，
+        // 不依赖 completionHandler（其回调时机不精确，是偶发欠流电音的根因）。
+        var nextScheduleTime: AVAudioFramePosition = 0
     }
     private var relayRecv: [String: RelayRecv] = [:]
     private let recvLock = NSLock()
@@ -832,11 +835,11 @@ final class EngineBridge: NSObject, ObservableObject {
                 if !node.isPlaying { node.play() }
             }
         }
-        // 中断会丢弃已排程缓冲、completionHandler 可能不回调 → 重置前瞻计数，
-        // 让消费泵立即重新填满队列，避免恢复后因计数卡住而静音。
+        // 中断会丢弃已排程缓冲。把排程游标清零，让消费泵用节点新时间轴重新排程，
+        // 避免游标停在过去导致一次性灌入巨量 buffer 或长期静音。
         recvLock.lock()
         for r in relayRecv.values {
-            r.scheduledFrames = 0
+            r.nextScheduleTime = 0
             r.fade = 1
         }
         recvLock.unlock()
@@ -1073,75 +1076,90 @@ final class EngineBridge: NSObject, ObservableObject {
         playbackPumpActive = false
     }
 
-    /// 消费端驱动：维持 playerNode 队列里约 60ms 的已排程音频（3 个 20ms 分片）。
-    /// 每 tick 只补"已播完"的量，队列始终不空档、不积压——播放节奏由硬件时钟锁定。
-    /// 欠流（对端数据没到）时用 lastSample 平滑淡出，绝不硬填 0，杜绝电音/金属音。
-    /// 完全对齐 Web engine.js 的 onaudioprocess 消费模型。
+    /// 消费端驱动（最终版）：用 playerNode 自身播放时钟精确排程，彻底去掉 completionHandler。
+    /// - 每 tick 读节点当前 sampleTime，算出"已排程但还没播完"的量，只补差额到前瞻目标。
+    /// - 用绝对 sampleTime 首尾相接排程（at: AVAudioTime），节奏由音频硬件锁定，与 GCD tick 抖动无关。
+    /// - 这正是 Web engine.js onaudioprocess 的模型：硬件时钟驱动消费，网络抖动只影响缓冲不影响节奏。
+    /// - 欠流用 lastSample 平滑淡出（含缺口预扣减，逐行对齐 Web），绝不硬填 0 → 无电音。
     private func pumpOneFrame(for id: String) {
-        let chunkFrames = Int(sampleRate * 0.02)         // 20ms 分片
-        let aheadFrames = chunkFrames * 3                // 维持 60ms 前瞻
+        let chunkFrames = Int(sampleRate * 0.02)          // 20ms 分片
+        let aheadFrames = chunkFrames * 8                 // 160ms 前瞻（吸收偶发抖动尖峰）
         let gain: Float = deafen ? 0 : Float(volume) / 100.0
 
-        recvLock.lock()
-        guard let r = relayRecv[id], r.started else { recvLock.unlock(); return }
-
-        // 一次补齐到前瞻目标：只要已排程量 < 60ms 就继续排分片。
-        var toSchedule: [[Float]] = []
-        while r.scheduledFrames < aheadFrames {
-            var out = [Float](repeating: 0, count: chunkFrames)
-            var filled = 0
-            // 从抖动缓冲精确取数（样本守恒）
-            while filled < chunkFrames, let first = r.queue.first {
-                let avail = first.count - r.qpos
-                if avail <= 0 { r.queue.removeFirst(); r.qpos = 0; continue }
-                let take = min(chunkFrames - filled, avail)
-                for i in 0..<take { out[filled + i] = first[r.qpos + i] }
-                r.qpos += take; filled += take; r.buffered -= take
-                r.lastSample = out[filled - 1]; r.fade = 1
-                if r.qpos >= first.count { r.queue.removeFirst(); r.qpos = 0 }
-            }
-            // 欠流：绝不硬填 0（静音→声音硬跳 = 电音）。lastSample 在 10ms 内平滑淡出。
-            if filled < chunkFrames {
-                let fadeStep: Float = 1.0 / Float(max(1, Int(sampleRate * 0.01)))
-                var f = r.fade
-                let s = r.lastSample
-                for i in filled..<chunkFrames {
-                    out[i] = s * f
-                    f = max(0, f - fadeStep)
-                }
-                r.fade = 0
-            }
-            // 应用音量后交给 scheduleBuffer
-            for i in 0..<chunkFrames { out[i] *= gain }
-            toSchedule.append(out)
-            r.scheduledFrames += chunkFrames
-        }
-        recvLock.unlock()
-
-        guard !toSchedule.isEmpty else { return }
         guardedAudio {
             ensurePlayer(for: id)
             guard let node = playerNodes[id] else { return }
-            for out in toSchedule {
-                guard let buf = AVAudioPCMBuffer(pcmFormat: playbackFormat, frameCapacity: AVAudioFrameCount(out.count)) else { continue }
-                buf.frameLength = AVAudioFrameCount(out.count)
-                if let ch = buf.floatChannelData {
-                    for i in 0..<out.count { ch[0][i] = out[i] }
+
+            // 节点当前真实播放位置（音频硬件时钟）。首帧 node 刚 play 时可能拿不到，
+            // 用 playerTime(forNodeTime:) 转换；拿不到就按 0 处理（此时 nextScheduleTime 也是 0）。
+            var playedSamples: AVAudioFramePosition = 0
+            if let last = node.lastRenderTime,
+               let ptime = node.playerTime(forNodeTime: last) {
+                playedSamples = ptime.sampleTime
+            }
+
+            recvLock.lock()
+            guard let r = relayRecv[id], r.started else { recvLock.unlock(); return }
+
+            // 时钟异常保护：中断恢复后游标可能落后于节点时间，直接对齐，避免一次性排入巨量 buffer。
+            if r.nextScheduleTime < playedSamples { r.nextScheduleTime = playedSamples }
+            let queued = r.nextScheduleTime - playedSamples
+            let needFrames = aheadFrames - Int(queued)
+            guard needFrames > 0 else { recvLock.unlock(); return }
+
+            // 只补齐差额（按 20ms 分片向下取整），首尾相接。
+            var toSchedule: [(buf: AVAudioPCMBuffer, time: AVAudioTime)] = []
+            var scheduled = 0
+            while scheduled + chunkFrames <= needFrames {
+                var out = [Float](repeating: 0, count: chunkFrames)
+                var filled = 0
+                // 从抖动缓冲精确取数（样本守恒）
+                while filled < chunkFrames, let first = r.queue.first {
+                    let avail = first.count - r.qpos
+                    if avail <= 0 { r.queue.removeFirst(); r.qpos = 0; continue }
+                    let take = min(chunkFrames - filled, avail)
+                    for i in 0..<take { out[filled + i] = first[r.qpos + i] }
+                    r.qpos += take; filled += take; r.buffered -= take
+                    r.lastSample = out[filled - 1]; r.fade = 1
+                    if r.qpos >= first.count { r.queue.removeFirst(); r.qpos = 0 }
                 }
-                // at: nil → 排在上一个分片之后，首尾相接。播完后回调递减计数，
-                // 下一 tick 只补差额，队列恒定维持 60ms，绝不空档。
-                node.scheduleBuffer(buf, at: nil, options: [], completionHandler: { [weak self] in
-                    guard let self = self else { return }
-                    self.recvLock.lock()
-                    if let rr = self.relayRecv[id] {
-                        rr.scheduledFrames = max(0, rr.scheduledFrames - chunkFrames)
+                // 欠流：逐行对齐 Web engine.js 的淡出（先按缺口长度预扣 fade，再逐样本递减）。
+                // 绝不硬填 0（静音→声音硬跳 = 电音）。
+                if filled < chunkFrames {
+                    let fadeStep: Float = 1.0 / Float(max(1, Int(sampleRate * 0.01)))
+                    let gap = chunkFrames - filled
+                    var f = max(0, r.fade - fadeStep * Float(gap))
+                    let s = r.lastSample
+                    for i in filled..<chunkFrames {
+                        out[i] = s * f
+                        f = max(0, f - fadeStep)
                     }
-                    self.recvLock.unlock()
-                })
+                    r.fade = 0
+                }
+                for i in 0..<chunkFrames { out[i] *= gain }
+
+                let atSample = r.nextScheduleTime
+                r.nextScheduleTime += AVAudioFramePosition(chunkFrames)
+                scheduled += chunkFrames
+
+                guard let buf = AVAudioPCMBuffer(pcmFormat: playbackFormat, frameCapacity: AVAudioFrameCount(chunkFrames)) else { continue }
+                buf.frameLength = AVAudioFrameCount(chunkFrames)
+                if let ch = buf.floatChannelData {
+                    for i in 0..<chunkFrames { ch[0][i] = out[i] }
+                }
+                toSchedule.append((buf, AVAudioTime(sampleTime: atSample, atRate: sampleRate)))
+            }
+            recvLock.unlock()
+
+            // 绝对 sampleTime 排程：每个 buffer 精确接在上一 buffer 之后，由硬件时钟播放。
+            // 不用 completionHandler → 消除其回调时机不精确导致的偶发欠流电音。
+            for item in toSchedule {
+                node.scheduleBuffer(item.buf, at: item.time, options: [], completionHandler: nil)
             }
         }
     }
 
+    /// 确保对端播放节点存在并处于播放状态。
     private func ensurePlayer(for id: String) {
         // 节点存在且正在播放就直接返回；中断后 isPlaying 会变 false，需重新 play。
         if let node = playerNodes[id], node.isPlaying { return }
@@ -1157,9 +1175,9 @@ final class EngineBridge: NSObject, ObservableObject {
                 playEngine.attach(node)
                 playEngine.connect(node, to: playEngine.mainMixerNode, format: playbackFormat)
                 playerNodes[id] = node
-                // 新节点的播放队列是空的，重置前瞻计数，否则旧计数不减会导致泵停止补帧。
+                // 新节点时间轴从 0 开始，排程游标也归零，保证首个 buffer 从节点时间 0 精确排入。
                 recvLock.lock()
-                relayRecv[id]?.scheduledFrames = 0
+                relayRecv[id]?.nextScheduleTime = 0
                 relayRecv[id]?.lastSample = 0
                 relayRecv[id]?.fade = 1
                 recvLock.unlock()
@@ -1174,12 +1192,16 @@ final class EngineBridge: NSObject, ObservableObject {
         }
     }
 
+    /// 移除对端播放节点（离房/对端退出）。
     private func removePlayer(for id: String) {
         guard let node = playerNodes.removeValue(forKey: id) else { return }
         guardedAudio {
             node.stop()
             playEngine.detach(node)
         }
+        recvLock.lock()
+        relayRecv.removeValue(forKey: id)
+        recvLock.unlock()
     }
 
     // MARK: - 电平定时器（120ms 上报，与 engine.js 一致）
