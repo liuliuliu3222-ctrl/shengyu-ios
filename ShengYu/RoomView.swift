@@ -4,37 +4,52 @@ struct RoomView: View {
     @EnvironmentObject var state: AppState
     @State private var showNoticeEdit = false
     @State private var chatText = ""
-    @State private var audienceExpanded = false
+    @State private var keyboardHeight: CGFloat = 0
     // 输入框焦点：键盘弹出时用它隐藏底部功能栏，避免整栏被键盘一起抬高。
     @FocusState private var chatFocused: Bool
 
     var body: some View {
-        ZStack {
-            // 房间背景（可上传）——用 absoluteMediaURL 补全相对路径
-            if let u = absoluteMediaURL(state.roomBgURL) {
-                AsyncImage(url: u) { img in
-                    if case .success(let image) = img { image.resizable().scaledToFill().ignoresSafeArea() }
-                    else { C.bg.ignoresSafeArea() }
+        GeometryReader { geo in
+            ZStack {
+                // 房间背景（可上传）——用 absoluteMediaURL 补全相对路径
+                if let u = absoluteMediaURL(state.roomBgURL) {
+                    AsyncImage(url: u) { img in
+                        if case .success(let image) = img { image.resizable().scaledToFill().ignoresSafeArea() }
+                        else { C.bg.ignoresSafeArea() }
+                    }
+                    Color.black.opacity(0.45).ignoresSafeArea()
+                } else {
+                    C.bg.ignoresSafeArea()
                 }
-                Color.black.opacity(0.45).ignoresSafeArea()
-            } else {
-                C.bg.ignoresSafeArea()
-            }
 
-            VStack(spacing: 0) {
-                header
-                noticeBar
-                seatStage
-                audienceBar
-                chatPanel
+                // 主内容：完全忽略键盘，键盘弹出时 header/麦位/聊天区原地不动
+                VStack(spacing: 0) {
+                    header
+                    noticeBar
+                    seatStage
+                    audienceBar
+                    chatPanel
+                }
+                .ignoresSafeArea(.keyboard)
+                .padding(.bottom, 74)   // 给底部输入框浮层留位置
+
+                // 输入框浮层：贴底；键盘弹出时精确抬到键盘正上方，不被遮挡
+                VStack {
+                    Spacer(minLength: 0)
+                    bottomBar
+                }
+                .padding(.bottom, keyboardHeight > 0 ? keyboardHeight : geo.safeAreaInsets.bottom)
             }
-            // 【关键】主内容忽略键盘安全区：键盘弹出时 header/麦位/聊天区都不会被整体抬高。
-            .ignoresSafeArea(.keyboard)
         }
-        // 【关键】输入框放进底部安全区 inset：键盘弹出时系统只把这一条推到键盘正上方，
-        // 其余界面原地不动。聊天区只是高度变矮，页面整体不再上移。
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            bottomBar
+        // 直接监听键盘高度：输入框随键盘精确上移，页面其余部分不动
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+            guard let info = note.userInfo,
+                  let frame = info[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
+            let h = UIScreen.main.bounds.height - frame.origin.y
+            withAnimation(.easeOut(duration: 0.16)) { keyboardHeight = max(0, h) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            withAnimation(.easeOut(duration: 0.16)) { keyboardHeight = 0 }
         }
         .animation(.easeInOut(duration: 0.18), value: chatFocused)
         .sheet(isPresented: $state.showDiagnose) { DiagnoseSheet() }
@@ -102,64 +117,39 @@ struct RoomView: View {
         .padding(.top, 14)
     }
 
-    // MARK: - 麦下用户栏：参考样式的横向折叠条（右侧显示"N人 / 麦下"）
+    // MARK: - 麦下用户栏：横向条。点头像直接操作；点"N人/麦下"弹出全用户页。
     private var audienceBar: some View {
         let onSeatIds = Set(state.seats.compactMap { $0.id })
         let audience = state.peers.values.filter { !onSeatIds.contains($0.id) }
-        return VStack(spacing: 6) {
-            Button { withAnimation(.easeInOut(duration: 0.18)) { audienceExpanded.toggle() } } label: {
-                HStack(spacing: 8) {
-                    // 左侧：麦下用户头像缩略（最多 5 个）
-                    if audience.isEmpty {
-                        Spacer()
-                    } else {
-                        HStack(spacing: -8) {
-                            ForEach(audience.prefix(5), id: \.id) { p in
-                                AvatarView(url: p.avatar, size: 20, placeholder: "🐱")
-                                    .overlay(Circle().stroke(C.bg, lineWidth: 1.5))
-                            }
-                        }
-                        Spacer()
-                    }
-                    // 右侧：人数 + "麦下"
-                    VStack(alignment: .trailing, spacing: 0) {
-                        Text("\(audience.count)人")
-                            .font(.system(size: 11, weight: .semibold)).foregroundColor(C.text)
-                        Text("麦下")
-                            .font(.system(size: 9)).foregroundColor(C.sub)
-                    }
-                    Image(systemName: audienceExpanded ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 9)).foregroundColor(C.sub)
+        return HStack(spacing: 8) {
+            // 左侧：麦下用户头像缩略（最多 5 个），点头像直接打开资料卡操作
+            HStack(spacing: -8) {
+                ForEach(audience.prefix(5), id: \.id) { p in
+                    AvatarView(url: p.avatar, size: 24, placeholder: "🐱")
+                        .overlay(Circle().stroke(C.bg, lineWidth: 1.5))
+                        .onTapGesture { state.profilePeer = p }
                 }
-                .padding(.horizontal, 12)
-                .frame(height: 32)
-                .background(C.bgCard)
-                .cornerRadius(9)
+            }
+            Spacer(minLength: 4)
+            // 右侧：点"N人 / 麦下"弹出全用户页
+            Button { state.showAudienceList = true } label: {
+                VStack(alignment: .trailing, spacing: 0) {
+                    Text("\(audience.count)人")
+                        .font(.system(size: 12, weight: .semibold)).foregroundColor(C.text)
+                    Text("麦下")
+                        .font(.system(size: 10)).foregroundColor(C.sub)
+                }
             }
             .buttonStyle(.plain)
-
-            // 展开后显示完整麦下成员列表（无成员时不显示任何占位文字）
-            if audienceExpanded && !audience.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 14) {
-                        ForEach(audience, id: \.id) { p in
-                            VStack(spacing: 5) {
-                                AvatarView(url: p.avatar, size: 40, placeholder: "🐱")
-                                    .overlay(Circle().stroke(C.stroke, lineWidth: 1))
-                                Text(p.name.isEmpty ? "用户" : p.name)
-                                    .font(.system(size: 10)).foregroundColor(C.text)
-                                    .lineLimit(1).frame(width: 44)
-                            }
-                            .onTapGesture { state.profilePeer = p }
-                        }
-                    }
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 6)
-                }
-            }
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 12)
+        .padding(.horizontal, 12)
+        .frame(height: 46)
+        .frame(maxWidth: 220)
+        .background(C.bgCard)
+        .cornerRadius(12)
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(C.stroke, lineWidth: 1))
+        .padding(.top, 6)
+        .sheet(isPresented: $state.showAudienceList) { AudienceListSheet() }
     }
 
     private func seatCell(_ seat: Seat, size: CGFloat) -> some View {
@@ -292,6 +282,65 @@ struct RoomView: View {
     private func firstEmptySeat() -> Int {
         for i in 1..<9 { if state.seats[i].id == nil { return i } }
         return 1
+    }
+}
+
+// MARK: - 麦下全用户列表页：点"N人/麦下"弹出，点任一用户直接操作
+private struct AudienceListSheet: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+
+    private var audience: [Peer] {
+        let onSeatIds = Set(state.seats.compactMap { $0.id })
+        return state.peers.values.filter { !onSeatIds.contains($0.id) }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                C.bg.ignoresSafeArea()
+                if audience.isEmpty {
+                    Text("麦下暂时没有用户")
+                        .font(.system(size: 13)).foregroundColor(C.sub)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(audience, id: \.id) { p in
+                                Button {
+                                    dismiss()
+                                    state.profilePeer = p
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        AvatarView(url: p.avatar, size: 42, placeholder: "🐱")
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(p.name.isEmpty ? "用户" : p.name)
+                                                .font(.system(size: 14, weight: .medium)).foregroundColor(C.text)
+                                            Text(p.role == "owner" ? "房主" : (p.role == "admin" ? "管理员" : "成员"))
+                                                .font(.system(size: 11)).foregroundColor(C.sub)
+                                        }
+                                        Spacer()
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 12)).foregroundColor(C.sub)
+                                    }
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 10)
+                                }
+                                .buttonStyle(.plain)
+                                Divider().background(C.stroke.opacity(0.5)).padding(.leading, 70)
+                            }
+                        }
+                        .padding(.top, 8)
+                    }
+                }
+            }
+            .navigationTitle("麦下用户（\(audience.count)）")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }.foregroundColor(C.gold)
+                }
+            }
+        }
     }
 }
 

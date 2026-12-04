@@ -757,27 +757,30 @@ final class EngineBridge: NSObject, ObservableObject {
     func startAudioKeepAlive() { /* 原生引擎无需保活定时器 */ }
     func stopAudioKeepAlive() { }
 
-    /// 幂等：确保音频会话处于 playAndRecord + active，且音频引擎在运行。
-    /// 每次采集/播放前都会调用；重复调用安全，并且能从中断（来电/后台/路由切换）中恢复。
-    /// 关键修复：不再"只配置一次"——被中断后系统会把会话置为非 active，
-    /// 旧代码因 audioSessionConfigured==true 直接跳过，导致引擎停摆、双向无声。
+    /// 幂等：确保音频会话处于 playAndRecord + active。
+    /// 【重要】这里绝不能 start 引擎！进房时(onJoined)会走 activateAudioSession→这里，
+    /// 若此时引擎无 input tap 就先启动，之后再装 tap 会拿不到麦克风数据(自电平恒为0)。
+    /// 引擎只在 startMicCapture / ensurePlayer 里、且 tap/node 就绪后才启动。
     private func ensureAudioReady() {
         guardedAudio {
             let s = AVAudioSession.sharedInstance()
             if s.category != .playAndRecord || s.mode != .default {
-                do {
-                    try s.setCategory(.playAndRecord, mode: .default,
-                                      options: [.defaultToSpeaker, .allowBluetoothHFP])
-                } catch {
-                    try? s.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
-                }
+                // 去掉 .allowBluetoothHFP：它会把输入路由切到蓝牙 HFP，
+                // 没连蓝牙时也可能让内置麦克风变静音。输入固定走内置麦，输出仍可走扬声器/耳机。
+                try? s.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
             }
             try? s.setPreferredSampleRate(sampleRate)
             try? s.setPreferredIOBufferDuration(0.01)
             // 无条件重激活：中断后必须重试，setActive(true) 本身幂等
             try? s.setActive(true, options: [.notifyOthersOnDeactivation])
             audioSessionConfigured = true
-            // 会话激活后再启动引擎；否则 start() 可能拿到未就绪硬件而失败
+        }
+    }
+
+    /// 引擎启动的唯二入口都用它。装 input tap 前必须先 stop，装好再 start，
+    /// 否则运行中的引擎不会把麦克风数据送给新建的 tap（iOS 上非常常见的静音坑）。
+    private func startEngineSafely() {
+        guardedAudio {
             if !audioEngine.isRunning { try? audioEngine.start() }
         }
     }
@@ -822,22 +825,23 @@ final class EngineBridge: NSObject, ObservableObject {
     }
 
     private func startMicCapture() {
-        configureAudioSession()
+        ensureAudioReady()
         if micTapInstalled { return }
         guardedAudio {
             let input = audioEngine.inputNode
-            let hw = input.inputFormat(forBus: 0)
-            // 权限未授权时 inputFormat 可能为 0 采样率，直接安装 tap 会抛异常
-            guard hw.sampleRate > 0, hw.channelCount > 0 else { return }
+            // 【关键】让 AVAudioEngine 直接以协议格式(48k 单声道)输出 tap 数据，
+            // 硬件→48k 的重采样由引擎自动完成。绝不再手写 AVAudioConverter——
+            // 它的输入闭包在部分 iOS 版本会返回空帧，导致自电平为 0、发出全是静音。
             let target = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
             inputFormat = target
-            converter = (hw.sampleRate != sampleRate || hw.channelCount != 1)
-                ? AVAudioConverter(from: hw, to: target) : nil
-            input.installTap(onBus: 0, bufferSize: 1024, format: hw) { [weak self] buf, _ in
+            converter = nil
+            // 装 tap 前先停引擎：运行中的引擎装 tap 常拿不到麦克风数据。
+            if audioEngine.isRunning { audioEngine.stop() }
+            input.installTap(onBus: 0, bufferSize: 1024, format: target) { [weak self] buf, _ in
                 self?.onCaptured(buffer: buf)
             }
             micTapInstalled = true
-            if !audioEngine.isRunning { try? audioEngine.start() }
+            try? audioEngine.start()
         }
     }
 
@@ -850,21 +854,9 @@ final class EngineBridge: NSObject, ObservableObject {
     }
 
     private func onCaptured(buffer: AVAudioPCMBuffer) {
-        let target = inputFormat ?? playbackFormat
-        var pcm: [Float] = []
-        if let conv = converter, let outBuf = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: 4096) {
-            var consumed = false
-            conv.convert(to: outBuf, error: nil) { _, status in
-                if consumed { status.pointee = .noDataNow }
-                else { status.pointee = .haveData; consumed = true }
-                return buffer
-            }
-            if let ch = outBuf.floatChannelData {
-                pcm = Array(UnsafeBufferPointer(start: ch[0], count: Int(outBuf.frameLength)))
-            }
-        } else if let ch = buffer.floatChannelData {
-            pcm = Array(UnsafeBufferPointer(start: ch[0], count: Int(buffer.frameLength)))
-        }
+        // tap 已按 48k 单声道输出，直接取 floatChannelData，零转换。
+        guard let ch = buffer.floatChannelData else { return }
+        let pcm = Array(UnsafeBufferPointer(start: ch[0], count: Int(buffer.frameLength)))
         guard !pcm.isEmpty else { return }
 
         var sum: Float = 0
@@ -916,10 +908,8 @@ final class EngineBridge: NSObject, ObservableObject {
     }
 
     private func ensurePlayer(for id: String) {
-        // 旧代码：节点存在就直接 return。但中断后节点会停止播放，必须重新 play。
-        // 且中途抛异常被 @catch 吞掉时，playerNodes[id] 已写入却没 play → 永久无声。
+        // 节点存在且正在播放就直接返回；中断后 isPlaying 会变 false，需重新 play。
         if let node = playerNodes[id], node.isPlaying { return }
-        ensureAudioReady()
         guardedAudio {
             let node: AVAudioPlayerNode
             if let existing = playerNodes[id] {
@@ -1000,11 +990,13 @@ final class EngineBridge: NSObject, ObservableObject {
                 "levels": peerLevels[id] ?? 0, "name": p["name"] ?? "",
             ])
         }
+        let inRate = audioEngine.inputNode.inputFormat(forBus: 0).sampleRate
         emit("onDiagnose", [
             "joined": joined, "selfId": selfId, "onSeat": onSeat, "micOn": micOn,
             "forceMuted": forceMuted, "deafen": deafen, "volume": volume,
             "selfLevel": sl, "audioCtx": "native-running", "peers": peerArr,
-            "relay": ["mode": true, "sending": micTapInstalled, "receivers": receivers, "seq": relaySeq],
+            "relay": ["mode": true, "sending": micTapInstalled, "receivers": receivers, "seq": relaySeq,
+                      "engine": audioEngine.isRunning, "inRate": inRate],
         ])
     }
 

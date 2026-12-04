@@ -51,6 +51,7 @@ final class AppState: ObservableObject {
     @Published var showDiagnose: Bool = false
     @Published var profilePeer: Peer? = nil     // 点头像弹出的资料卡
     @Published var showSettings: Bool = false
+    @Published var showAudienceList: Bool = false   // 麦下全用户列表页
 
     private var toastWork: DispatchWorkItem?
     private let engine = EngineBridge.shared
@@ -433,7 +434,9 @@ final class AppState: ObservableObject {
         s += "登录:\(o["joined"] as? Bool ?? false)  在麦:\(o["onSeat"] as? Bool ?? false)  开麦:\(o["micOn"] as? Bool ?? false)\n"
         s += "音频上下文:\(o["audioCtx"] as? String ?? "-")  自电平:\((o["selfLevel"] as? NSNumber)?.intValue ?? -1)  音量:\((o["volume"] as? NSNumber)?.intValue ?? -1)\n"
         if let relay = o["relay"] as? [String: Any] {
+            let rate = (relay["inRate"] as? NSNumber)?.doubleValue ?? 0
             s += "中转: sending=\(relay["sending"] as? Bool ?? false) receivers=\((relay["receivers"] as? NSNumber)?.intValue ?? 0) seq=\((relay["seq"] as? NSNumber)?.intValue ?? 0)\n"
+            s += "引擎:\(relay["engine"] as? Bool ?? false) 输入采样率:\(Int(rate))\n"
         }
         if let ps = o["peers"] as? [[String: Any]] {
             s += "对端(\(ps.count)):\n"
