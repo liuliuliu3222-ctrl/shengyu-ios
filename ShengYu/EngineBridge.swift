@@ -67,6 +67,12 @@ final class EngineBridge: NSObject, ObservableObject {
     private var sentFrames: Int = 0       // 已发送帧数（诊断用）
     private let levelLock = NSLock()
 
+    // 音频分帧发送队列：一次 tap 回调切成多帧后按 6ms 间隔逐帧发出，
+    // 避开服务端 5ms 限速（否则同一瞬间连发多帧会被丢弃）。
+    private var audioSendQueue: [[String: Any]] = []
+    private var audioSendTimer: Timer?
+    private let audioSendLock = NSLock()
+
     private class RelayRecv {
         var queue: [[Float]] = []
         var buffered = 0
@@ -696,7 +702,7 @@ final class EngineBridge: NSObject, ObservableObject {
 
     private func resetRoom() {
         reconnectTimer?.invalidate(); reconnectTimer = nil
-        stopMeter(); stopRTT()
+        stopMeter(); stopRTT(); stopAudioSendTimer()
         ws?.cancel(); ws = nil
         stopMicCapture()
         recvLock.lock(); relayRecv.removeAll(); recvLock.unlock()
@@ -896,9 +902,7 @@ final class EngineBridge: NSObject, ObservableObject {
         levelLock.lock(); selfLevel = lvl; levelLock.unlock()
 
         guard onSeat && micOn && !forceMuted && joined else { return }
-        let now = Date().timeIntervalSince1970
-        if now - lastAudioSend < 0.005 { return }
-        lastAudioSend = now
+        guard let sock = ws, sock.state == .running else { return }
 
         var ints = [Int16](repeating: 0, count: pcm.count)
         for i in 0..<pcm.count {
@@ -907,11 +911,46 @@ final class EngineBridge: NSObject, ObservableObject {
         }
         levelLock.lock()
         sentNonZero = ints.filter { $0 != 0 }.count
-        sentFrames += 1
         levelLock.unlock()
-        let bytes = ints.withUnsafeBytes { Data($0) }
-        relaySeq = (relaySeq + 1) & 0xffff
-        sendWS(["type": "audio", "seq": relaySeq, "data": bytes.base64EncodedString()])
+
+        // 【决定性修复】服务端单帧上限 12288 字符；一次 tap 回调可能给 ~4741 样本，
+        // 整帧 base64 达 12600 字符会【被服务端静默丢弃】——这就是采集有声(seq在涨)
+        // 但对端永远收不到(receivers=0)的根因。必须切成与 Web 端一致的 1024 样本小帧。
+        // Web ScriptProcessor 每帧 1024 样本=2732 base64 字符，远低于上限，所以其他端正常。
+        // 服务端还有 5ms 限速：同一瞬间连发多帧会被丢，所以入队后由定时器按 6ms 逐帧发出。
+        let frameSize = 1024
+        var offset = 0
+        audioSendLock.lock()
+        while offset < ints.count {
+            let end = min(offset + frameSize, ints.count)
+            let chunk = Array(ints[offset..<end])
+            let bytes = chunk.withUnsafeBytes { Data($0) }
+            relaySeq = (relaySeq + 1) & 0xffff
+            audioSendQueue.append(["type": "audio", "seq": relaySeq, "data": bytes.base64EncodedString()])
+            offset = end
+        }
+        // 队列过长说明网络发送跟不上采集，丢弃旧帧防延迟累积（保留最新 24 帧 ≈ 500ms）
+        if audioSendQueue.count > 24 { audioSendQueue.removeFirst(audioSendQueue.count - 24) }
+        audioSendLock.unlock()
+        startAudioSendTimer()
+    }
+
+    /// 按 6ms 间隔逐帧发送音频队列，避开服务端 5ms 限速。
+    private func startAudioSendTimer() {
+        if audioSendTimer != nil { return }
+        audioSendTimer = Timer.scheduledTimer(withTimeInterval: 0.006, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            self.audioSendLock.lock()
+            let item = self.audioSendQueue.isEmpty ? nil : self.audioSendQueue.removeFirst()
+            self.audioSendLock.unlock()
+            guard let obj = item else { return }
+            self.sendWS(obj)
+            self.levelLock.lock(); self.sentFrames += 1; self.levelLock.unlock()
+        }
+    }
+    private func stopAudioSendTimer() {
+        audioSendTimer?.invalidate(); audioSendTimer = nil
+        audioSendLock.lock(); audioSendQueue.removeAll(); audioSendLock.unlock()
     }
 
     // MARK: - 播放：relay 音频入队 + 抖动缓冲 + 排入 AVAudioPlayerNode
@@ -1052,5 +1091,6 @@ final class EngineBridge: NSObject, ObservableObject {
         rttTimer?.invalidate()
         reconnectTimer?.invalidate()
         connectTimer?.invalidate()
+        audioSendTimer?.invalidate()
     }
 }
